@@ -1,6 +1,6 @@
 # debian-admin
 
-A setup script for a Debian desktop on Btrfs: separate subvolumes for `/home`, `/data` and the apps' data, snapshots with a one-command rollback, KDE Plasma, Podman, Flatpak, Incus (with its web UI) and VirtualBox. It resumes after each reboot.
+A setup script for a Debian desktop on Btrfs: separate subvolumes for `/home`, `/data` and the apps' data, snapshots with a one-command rollback, KDE Plasma, Podman, Flatpak, Incus (with its web UI) and VirtualBox. You choose from a menu which parts to install, and it resumes after each reboot.
 
 On a fresh Debian install (Btrfs, root in a subvolume called `@rootfs`), after the first login:
 

@@ -1,6 +1,6 @@
 # 10 · Trusted certificate for the Incus web UI (step `incus_cert`)
 
-Optional. Incus serves its web UI with a self-signed certificate, so browsers warn every time. This makes a small private certificate authority (CA), issues a certificate for `127.0.0.1` and `localhost`, gives it to Incus, and makes your browsers trust the CA. The script skips it with `SKIP_UI_CERT=1`.
+Optional. Incus serves its web UI with a self-signed certificate, so browsers warn every time. This makes a small private certificate authority (CA), issues a certificate for `127.0.0.1` and `localhost`, gives it to Incus, and makes your browsers trust the CA. It is the part `incus_cert` in the script's menu (it needs Incus); the script also skips it with `SKIP_UI_CERT=1`.
 
 The CA's private key is deleted right after signing, so nobody can issue more certificates with it. It is only trusted for what you install it into.
 

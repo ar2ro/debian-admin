@@ -4,18 +4,23 @@
 #
 # Automates the guides from the first login after the netinstall (the part of
 # debian-02 that starts with "Then update, install the tools the next stages
-# need") up to a working KDE Plasma desktop with a "Base KDE" snapshot
-# (the end of debian-05), then the apps guide (debian-02-apps.md): Podman and
-# Flatpak checks, Incus with its web UI, and VirtualBox with its Extension Pack. Afterwards, continue
-# with debian-06-config.md.
+# need"): the base system (Btrfs subvolumes, snapshots, rollback), and then the
+# parts you choose from a menu: KDE Plasma, Flatpak, Podman, Incus with its web
+# UI (and a trusted certificate for it), VirtualBox with its Extension Pack.
+# Afterwards, continue with debian-06-config.md.
 #
-#   SKIP_UI_CERT=1 bash debian-setup.sh    do not make the browser trust the
-#                                          Incus web UI at https://127.0.0.1:8443
-#
-#   bash debian-setup.sh              run, or resume where the last run stopped
-#   bash debian-setup.sh --status     show progress
+#   bash debian-setup.sh              run, or resume where the last run stopped.
+#                                     The first time, it shows the menu.
+#   bash debian-setup.sh --select     show the menu again (for example to add a
+#                                     part later)
+#   bash debian-setup.sh --components kde,incus
+#                                     choose without the menu. Names: kde, flatpak,
+#                                     podman, incus, incus_cert, virtualbox, all,
+#                                     none (also: COMPONENTS=incus bash ...)
+#   bash debian-setup.sh --status     show the choice and the progress
 #   bash debian-setup.sh --from STEP  redo from STEP (names in --status)
 #   SKIP_SELFTEST=1 bash debian-setup.sh   skip the practice rollback (not advised)
+#   SKIP_UI_CERT=1 bash debian-setup.sh    never make browsers trust the Incus UI
 #
 # Run it as your normal user, in a terminal (over ssh: ssh -t). It uses sudo and
 # asks for your password. It reboots by itself when a step needs it. After each
@@ -28,11 +33,20 @@
 
 set -Eeuo pipefail
 
-KDE_PACKAGES=(kde-plasma-desktop plasma-nm plasma-discover konsole dolphin yakuake kcalc okular ark krdc mpv gwenview kcolorchooser flatpak plasma-discover-backend-flatpak podman)
+KDE_PACKAGES=(kde-plasma-desktop plasma-nm plasma-discover konsole dolphin yakuake kcalc okular ark krdc mpv gwenview kcolorchooser)
 BASE_PACKAGES=(btrfs-progs git vim rsync curl gnupg ca-certificates systemd-zram-generator)
 
-STEPS=(base subvolumes mounts snapshots selftest_run selftest_check system_config clean_snapshot kde_install apps_check final
-       incus_install incus_init incus_check incus_cert virtualbox virtualbox_check virtualbox_extpack)
+STEPS=(base subvolumes mounts snapshots selftest_run selftest_check system_config clean_snapshot
+       kde_install flatpak podman apps_check final
+       incus_install incus_init incus_check incus_cert
+       virtualbox virtualbox_check virtualbox_extpack)
+
+# The parts you can choose. Every other step belongs to the base system, which is
+# always installed.
+ALL_COMPONENTS="kde flatpak podman incus incus_cert virtualbox"
+SELECTED=""          # the chosen parts, space separated (kept in the state file)
+FORCE_MENU=0
+COMPONENTS_ARG=""
 
 STATE_OLD=${STATE_OLD:-/var/lib/debian-setup/state}   # before /data exists
 STATE_NEW=${STATE_NEW:-/data/admin/setup-state}       # outside rollbacks
@@ -104,6 +118,147 @@ state_set() {
   sudo touch "$f"
   sudo sed -i "/^$1=/d" "$f"
   printf '%s=%s\n' "$1" "$2" | sudo tee -a "$f" >/dev/null
+}
+
+# --- what to install, and which steps are finished
+# Two lines in the state file:  SELECTED=<parts>   DONE=<finished steps>
+
+state_has() {
+  local f; f=$(state_file)
+  [[ -f $f ]] && grep -q "^$1=" "$f"
+}
+
+component_label() {
+  case $1 in
+    kde)        echo "KDE Plasma desktop" ;;
+    flatpak)    echo "Flatpak (with Flathub)" ;;
+    podman)     echo "Podman" ;;
+    incus)      echo "Incus (with its web UI)" ;;
+    incus_cert) echo "Trusted certificate for the Incus web UI (needs Incus)" ;;
+    virtualbox) echo "VirtualBox (with its Extension Pack)" ;;
+  esac
+}
+
+has_component() { [[ " $SELECTED " == *" $1 "* ]]; }
+
+step_enabled() {   # does this step belong to the base system or to a selected part?
+  case $1 in
+    kde_install|final)                              has_component kde ;;
+    flatpak)                                        has_component flatpak ;;
+    podman)                                         has_component podman ;;
+    apps_check)                                     has_component flatpak || has_component podman ;;
+    incus_install|incus_init|incus_check)           has_component incus ;;
+    incus_cert)                                     has_component incus_cert ;;
+    virtualbox|virtualbox_check|virtualbox_extpack) has_component virtualbox ;;
+    *)                                              return 0 ;;
+  esac
+}
+
+is_done() {
+  local s
+  for s in $(state_val DONE); do
+    if [[ $s == "$1" ]]; then return 0; fi
+  done
+  return 1
+}
+
+mark_done() {
+  local l
+  if is_done "$1"; then return 0; fi
+  l=$(state_val DONE)
+  state_set DONE "${l:+$l }$1"
+}
+
+normalize_selection() {   # "kde,incus" / "all" / "none"  ->  checked list, in menu order
+  local in=${1//,/ } out="" w c
+  case " $in " in *" all "*) in=$ALL_COMPONENTS ;; esac
+  for w in $in; do
+    if [[ $w == none || $w == core ]]; then continue; fi
+    [[ " $ALL_COMPONENTS " == *" $w "* ]] \
+      || die "Unknown part '$w'. Parts: ${ALL_COMPONENTS// /, }, all, none"
+  done
+  for c in $ALL_COMPONENTS; do
+    [[ " $in " == *" $c "* ]] || continue
+    if [[ $c == incus_cert && " $in " != *" incus "* ]]; then
+      warn "The trusted certificate needs Incus: left out."
+      continue
+    fi
+    out+="$c "
+  done
+  printf '%s' "${out% }"
+}
+
+select_menu() {   # starts from $SELECTED, leaves the result in $SELECTED
+  local cur=" $SELECTED " c i t ans
+  local -a comps
+  read -ra comps <<< "$ALL_COMPONENTS"
+  while true; do
+    echo
+    echo "What should be installed on this machine?"
+    echo "The base system (Btrfs layout, snapshots, rollback) is always installed."
+    echo
+    i=0
+    for c in "${comps[@]}"; do
+      i=$((i + 1))
+      if [[ $cur == *" $c "* ]]; then t=x; else t=" "; fi
+      printf '  %d) [%s] %s\n' "$i" "$t" "$(component_label "$c")"
+    done
+    echo
+    ans=""
+    read -rp 'Number to toggle (several allowed, e.g. "1 4"), a = all, n = none, Enter = continue: ' ans || ans=""
+    case $ans in
+      "")    break ;;
+      a|A)   cur=" $ALL_COMPONENTS " ;;
+      n|N)   cur=" " ;;
+      *)
+        for t in $ans; do
+          if [[ $t =~ ^[0-9]+$ ]] && (( t >= 1 && t <= ${#comps[@]} )); then
+            c=${comps[$((t - 1))]}
+            if [[ $cur == *" $c "* ]]; then cur=${cur/ $c / }; else cur="$cur$c "; fi
+          else
+            echo "Not a valid choice: $t"
+          fi
+        done ;;
+    esac
+  done
+  SELECTED=$(normalize_selection "$cur")
+}
+
+resolve_selection() {   # --components / COMPONENTS= > menu (first run or --select) > saved choice
+  local arg=${COMPONENTS_ARG:-${COMPONENTS:-}}
+  if [[ -n $arg ]]; then
+    SELECTED=$(normalize_selection "$arg")
+    state_set SELECTED "$SELECTED"
+  elif (( FORCE_MENU )) || ! state_has SELECTED; then
+    if state_has SELECTED; then SELECTED=$(state_val SELECTED); else SELECTED=$ALL_COMPONENTS; fi
+    select_menu
+    state_set SELECTED "$SELECTED"
+  else
+    SELECTED=$(state_val SELECTED)
+  fi
+  echo "Selected parts: ${SELECTED:-none (base system only)}"
+}
+
+migrate_state() {   # older versions kept one line, STEP=<last finished step>; now there is a list
+  local last idx i d=""
+  if state_has DONE; then return 0; fi
+  last=$(state_val STEP)
+  if [[ -n $last ]]; then
+    idx=$(idx_of "$last")
+    if (( idx >= 0 )); then
+      for (( i = 0; i <= idx; i++ )); do d+="${STEPS[$i]} "; done
+    fi
+    # an installation made by an older version had everything
+    if ! state_has SELECTED; then state_set SELECTED "$ALL_COMPONENTS"; fi
+  fi
+  state_set DONE "${d% }"
+}
+
+next_step() {   # first step that is selected and not finished (nothing if all is done)
+  local s
+  for s in "${STEPS[@]}"; do
+    if ! is_done "$s" && step_enabled "$s"; then echo "$s"; return 0; fi
+  done
 }
 
 # --- snapper: number <TAB> cleanup <TAB> description, oldest first
@@ -542,18 +697,32 @@ step_clean_snapshot() {   # debian-05 step 1
   snap_list
 }
 
-step_kde_install() {   # debian-05 steps 2 to 4
+step_kde_install() {   # debian-05 steps 2 to 4 (the desktop; Flatpak and Podman have their own steps)
   say "Installing KDE Plasma (a big download)"
-  apt_get install "${KDE_PACKAGES[@]}"
+  local pkgs=("${KDE_PACKAGES[@]}")
+  if has_component flatpak; then pkgs+=(plasma-discover-backend-flatpak); fi   # so Discover can show Flatpak apps
+  apt_get install "${pkgs[@]}"
   apt_get install btrfs-assistant || warn "btrfs-assistant could not be installed. It is optional."
-  flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-  flatpak override --user --filesystem=/data
   sudo systemctl set-default graphical.target
   if systemctl cat sddm.service >/dev/null 2>&1; then sudo systemctl enable sddm.service || true; fi
 
   say "Handing the network to NetworkManager"
   network_handoff
   REBOOT=1
+}
+
+step_flatpak() {   # debian-02-apps: Flatpak with Flathub, and access to /data
+  say "Installing Flatpak"
+  local pkgs=(flatpak)
+  if has_component kde; then pkgs+=(plasma-discover-backend-flatpak); fi
+  apt_get install "${pkgs[@]}"
+  flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+  flatpak override --user --filesystem=/data
+}
+
+step_podman() {   # debian-02-apps: Podman
+  say "Installing Podman"
+  apt_get install podman
 }
 
 step_final() {   # debian-05 steps 5 and check
@@ -579,26 +748,28 @@ step_final() {   # debian-05 steps 5 and check
   snap_list
 }
 
-step_apps_check() {   # debian-02-apps: Flatpak and Podman (installed and configured in kde_install)
-  say "Checking Flatpak and Podman"
+step_apps_check() {   # debian-02-apps: checks for the Flatpak and Podman that were selected
+  say "Checking the selected container tools"
   local out root
-  command -v podman >/dev/null || die "podman is not installed. Stop and show me: apt policy podman"
-  command -v flatpak >/dev/null || die "flatpak is not installed. Stop and show me: apt policy flatpak"
-
-  out=$(flatpak remotes 2>&1 || true)
-  grep -q flathub <<< "$out" || die "The flathub remote is missing. Stop and show me: flatpak remotes"
-  out=$(flatpak override --user --show 2>&1 || true)
-  grep -q '/data' <<< "$out" || die "Flatpak apps have no access to /data. Stop and show me: flatpak override --user --show"
-  echo "OK: flathub is configured and Flatpak apps can reach /data."
-
-  # rootless Podman must keep its images inside your home (which is its own subvolume)
-  root=$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null || true)
-  if [[ -z $root ]]; then
-    warn "'podman info' failed. Look at it by hand: podman info | grep -i graphroot"
-  elif [[ $root == "$HOME"/* ]]; then
-    echo "OK: Podman stores its data in $root (inside your home)."
-  else
-    die "Podman's graphroot is $root, not inside your home. Stop and show me: podman info | grep -i graphroot"
+  if has_component flatpak; then
+    command -v flatpak >/dev/null || die "flatpak is not installed. Stop and show me: apt policy flatpak"
+    out=$(flatpak remotes 2>&1 || true)
+    grep -q flathub <<< "$out" || die "The flathub remote is missing. Stop and show me: flatpak remotes"
+    out=$(flatpak override --user --show 2>&1 || true)
+    grep -q '/data' <<< "$out" || die "Flatpak apps have no access to /data. Stop and show me: flatpak override --user --show"
+    echo "OK: flathub is configured and Flatpak apps can reach /data."
+  fi
+  if has_component podman; then
+    command -v podman >/dev/null || die "podman is not installed. Stop and show me: apt policy podman"
+    # rootless Podman must keep its images inside your home (which is its own subvolume)
+    root=$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null || true)
+    if [[ -z $root ]]; then
+      warn "'podman info' failed. Look at it by hand: podman info | grep -i graphroot"
+    elif [[ $root == "$HOME"/* ]]; then
+      echo "OK: Podman stores its data in $root (inside your home)."
+    else
+      die "Podman's graphroot is $root, not inside your home. Stop and show me: podman info | grep -i graphroot"
+    fi
   fi
 }
 
@@ -924,54 +1095,91 @@ do_reboot() {
 }
 
 show_status() {
-  local last next idx
-  last=$(state_val STEP)
-  idx=-1
-  if [[ -n $last ]]; then idx=$(idx_of "$last"); fi
-  echo "Steps: ${STEPS[*]}"
-  echo "Last finished step: ${last:-none}"
-  if (( idx + 1 < ${#STEPS[@]} )); then next=${STEPS[$((idx + 1))]}; echo "Next step: $next"; else echo "All steps are finished."; fi
+  local s mark next
+  if state_has SELECTED; then
+    echo "Selected parts: ${SELECTED:-none (base system only)}"
+  else
+    echo "Selected parts: not chosen yet (the menu appears when you run the script)"
+    SELECTED=$ALL_COMPONENTS
+  fi
+  for s in "${STEPS[@]}"; do
+    if is_done "$s"; then mark=done
+    elif step_enabled "$s"; then mark=pending
+    else mark=skipped
+    fi
+    printf '  %-8s %s\n' "$mark" "$s"
+  done
+  next=$(next_step)
+  if [[ -n $next ]]; then echo "Next step: $next"; else echo "All selected steps are finished."; fi
 }
 
-set_from() {
-  local i; i=$(idx_of "${1:-}")
+set_from() {   # everything from STEP on is to be done again
+  local i j d=""; i=$(idx_of "${1:-}")
   (( i >= 0 )) || die "Unknown step '${1:-}'. Steps: ${STEPS[*]}"
-  if (( i == 0 )); then state_set STEP ""; else state_set STEP "${STEPS[$((i - 1))]}"; fi
+  for (( j = 0; j < i; j++ )); do
+    if is_done "${STEPS[$j]}"; then d+="${STEPS[$j]} "; fi
+  done
+  state_set DONE "${d% }"
+  if ! step_enabled "$1"; then
+    warn "'$1' belongs to a part that is not selected, so it will be skipped. Add it with --select or --components."
+  fi
 }
 
 run_steps() {
-  local last done_idx=-1 i s
-  last=$(state_val STEP)
-  if [[ -n $last ]]; then done_idx=$(idx_of "$last"); fi
-  for i in "${!STEPS[@]}"; do
-    s=${STEPS[$i]}
-    if (( i <= done_idx )); then continue; fi
+  local s total=0 pos=0
+  for s in "${STEPS[@]}"; do
+    if step_enabled "$s"; then total=$((total + 1)); fi
+  done
+  for s in "${STEPS[@]}"; do
+    if ! step_enabled "$s"; then continue; fi
+    pos=$((pos + 1))
+    if is_done "$s"; then continue; fi
     CURRENT=$s
     REBOOT=0
-    say "Step $((i + 1)) of ${#STEPS[@]}: $s"
+    say "Step $pos of $total: $s"
     "step_$s"
-    state_set STEP "$s"
+    mark_done "$s"
     if (( REBOOT )); then do_reboot; return 0; fi
   done
   CURRENT=""
-  say "All done. KDE Plasma (snapshot Base KDE), Podman, Flatpak, Incus and VirtualBox are ready."
+  say "All done. Installed: base system${SELECTED:+, ${SELECTED// /, }}."
   echo "Continue with debian-06-config.md."
 }
 
 main() {
+  local from="" action=run
   case "${1:-}" in
     -h|--help) sed -n '2,/^set -E/p' "$SELF" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
   esac
+  while (( $# )); do
+    case $1 in
+      --status) action=status ;;
+      --select) FORCE_MENU=1 ;;
+      --from)
+        [[ $# -ge 2 ]] || die "--from needs a step name. Steps: ${STEPS[*]}"
+        from=$2; shift ;;
+      --components)
+        [[ $# -ge 2 ]] || die "--components needs a list, for example: --components kde,incus"
+        COMPONENTS_ARG=$2; shift ;;
+      *) die "Unknown option '$1'. Try --help" ;;
+    esac
+    shift
+  done
   exec > >(tee -a "$LOG") 2>&1
   preflight
   ( while true; do sudo -n true 2>/dev/null; sleep 50; kill -0 "$$" 2>/dev/null || exit 0; done ) &
   trap 'kill $! 2>/dev/null || true' EXIT
-  case "${1:-}" in
-    --status) show_status; exit 0 ;;
-    --from)   set_from "${2:-}"; show_status ;;
-    "")       ;;
-    *)        die "Unknown option '$1'. Try --help" ;;
-  esac
+  migrate_state
+  if [[ $action == status ]]; then
+    SELECTED=$(state_val SELECTED)
+    show_status
+    exit 0
+  fi
+  resolve_selection
+  if [[ -n $from ]]; then
+    set_from "$from"
+    echo "Will continue from: $(next_step)"
+  fi
   run_steps
   sleep 1
 }

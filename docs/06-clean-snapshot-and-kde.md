@@ -1,5 +1,7 @@
 # 06 · Clean snapshot and KDE Plasma (steps `clean_snapshot` and `kde_install`)
 
+`clean_snapshot` belongs to the base system. `kde_install` only runs if you chose the part `kde`; on a machine without KDE, skip sections 2 to 4.
+
 ## 1. Snapshot of the clean system (`clean_snapshot`)
 
 Do it once:
@@ -14,15 +16,9 @@ sudo snapper --no-dbus -c root create -d "clean netinstall"
 A big download.
 
 ```bash
-sudo apt install kde-plasma-desktop plasma-nm plasma-discover konsole dolphin yakuake kcalc okular ark krdc mpv gwenview kcolorchooser flatpak plasma-discover-backend-flatpak podman
+sudo apt install kde-plasma-desktop plasma-nm plasma-discover konsole dolphin yakuake kcalc okular ark krdc mpv gwenview kcolorchooser
 sudo apt install btrfs-assistant           # optional; fine if it is not available
-```
-
-Flatpak's store and permissions:
-
-```bash
-flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak override --user --filesystem=/data     # gives ALL Flatpak apps access to /data
+sudo apt install plasma-discover-backend-flatpak    # only if you also chose Flatpak
 ```
 
 Boot into the graphical login:
@@ -31,6 +27,8 @@ Boot into the graphical login:
 sudo systemctl set-default graphical.target
 sudo systemctl enable sddm.service
 ```
+
+Flatpak and Podman are not part of this step: see [07](07-flatpak-and-podman.md).
 
 ## 3. Hand the network to NetworkManager
 

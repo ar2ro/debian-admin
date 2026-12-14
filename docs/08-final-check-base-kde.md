@@ -1,5 +1,7 @@
 # 08 · Final check and the "Base KDE" snapshot (step `final`)
 
+Only for machines with the part `kde`.
+
 Do this from Konsole inside the Plasma desktop, not from a text console.
 
 ```bash
