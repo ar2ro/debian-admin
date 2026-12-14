@@ -205,11 +205,22 @@ select_menu() {   # starts from $SELECTED, leaves the result in $SELECTED
     done
     echo
     ans=""
-    read -rp 'Number to toggle (several allowed, e.g. "1 4"), a = all, n = none, Enter = continue: ' ans || ans=""
+    read -rp 'Everything is selected by default; type numbers to switch off/on (e.g. "1 4"), a = all, n = none, help = instructions, Enter = continue: ' ans || ans=""
     case $ans in
-      "")    break ;;
-      a|A)   cur=" $ALL_COMPONENTS " ;;
-      n|N)   cur=" " ;;
+      "")          break ;;
+      a|A)         cur=" $ALL_COMPONENTS " ;;
+      n|N)         cur=" " ;;
+      help|HELP|\?|-h|--help)
+        cat <<'EOF'
+
+The numbers you type toggle those items. Everything starts checked ([x]), so typing a number switches that item off, or back on if it is already off. Your answer to the prompt is not a list of what to install.
+For only 4 and 5, either of these works:
+- Option A: type 1 2 3 6 and press Enter. That switches off KDE, Flatpak, Podman and VirtualBox. The menu redraws with only 4 and 5 checked, and you press Enter again to continue.
+- Option B: type n and press Enter to clear everything, then type 4 5 and press Enter to switch those two on, then press Enter once more to continue.
+Check the menu after each answer. Only continue with an empty Enter once the [x] marks are what you want.
+You can skip the menu entirely with bash debian-setup.sh --components incus,incus_cert.
+EOF
+        ;;
       *)
         for t in $ans; do
           if [[ $t =~ ^[0-9]+$ ]] && (( t >= 1 && t <= ${#comps[@]} )); then
