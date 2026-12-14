@@ -1,0 +1,15 @@
+# Machine-specific progress of the script
+setup-state
+
+# Certificate material created on one machine
+incus-ui-cert/
+
+# Written by the step "snapshots"; the script recreates them
+apt-snapper.sh
+rollback.sh
+
+# Backups, logs and leftovers
+*.backup
+*.log
+*.send
+*.old
