@@ -33,8 +33,8 @@
 
 set -Eeuo pipefail
 
-KDE_PACKAGES=(kde-plasma-desktop plasma-nm plasma-discover konsole dolphin yakuake kcalc okular ark krdc mpv gwenview kcolorchooser)
-BASE_PACKAGES=(btrfs-progs git vim rsync curl gnupg ca-certificates systemd-zram-generator)
+KDE_PACKAGES=(kde-plasma-desktop plasma-nm sddm kcalc yakuake okular ark krdc mpv gwenview kcolorchooser)
+BASE_PACKAGES=(git vim curl tmux htop unzip tree jq acl fastfetch inotify-tools rsync btrfs-progs rsync gnupg ca-certificates systemd-zram-generator)
 
 STEPS=(base subvolumes mounts snapshots selftest_run selftest_check system_config clean_snapshot
        kde_install flatpak podman apps_check final
@@ -711,7 +711,7 @@ step_clean_snapshot() {   # debian-05 step 1
 step_kde_install() {   # debian-05 steps 2 to 4 (the desktop; Flatpak and Podman have their own steps)
   say "Installing KDE Plasma (a big download)"
   local pkgs=("${KDE_PACKAGES[@]}")
-  if has_component flatpak; then pkgs+=(plasma-discover-backend-flatpak); fi   # so Discover can show Flatpak apps
+  #if has_component flatpak; then pkgs+=(plasma-discover-backend-flatpak); fi   # so Discover can show Flatpak apps
   apt_get install "${pkgs[@]}"
   apt_get install btrfs-assistant || warn "btrfs-assistant could not be installed. It is optional."
   sudo systemctl set-default graphical.target
