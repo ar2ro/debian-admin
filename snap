@@ -1,0 +1,455 @@
+#!/bin/bash
+# snap - short commands for snapper (config "root") on this machine.
+# Install:  bash ./snap install      Help:  snap help
+# Full guide: 04-snap-usage.md
+set -u
+
+CONF=root
+ROLLBACK=/data/admin/rollback.sh
+APT_HOOK=/data/admin/apt-snapper.sh
+TOP=/run/btrfs-top
+SNAPDIR=/.snapshots
+DEST=/data/admin/snap
+VERSION=1.0
+COMMANDS="list ls show changes diff create check verify restore rollback delete rm cleanup old space install help version"
+
+if [[ -t 1 ]]; then
+  BOLD=$'\e[1m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RED=$'\e[31m'; RST=$'\e[0m'
+else
+  BOLD=; GREEN=; YELLOW=; RED=; RST=
+fi
+
+die() { echo "${RED}snap: $*${RST}" >&2; exit 1; }
+
+# ---------------------------------------------------------------- help
+usage_main() {
+cat <<EOF
+${BOLD}snap${RST} - short commands for snapper (config "$CONF")
+
+${BOLD}Usage:${RST} snap COMMAND [ARGS]        (sudo is added automatically)
+
+${BOLD}Look${RST}
+  list                      show snapshots (number 0 = the live system)
+  show N                    details of snapshot N
+  changes N [M]             files that differ between N and M (default M = now)
+  diff N [M] FILE           content difference of one file
+
+${BOLD}Make${RST}
+  create [DESCRIPTION]      new snapshot of / (asks for a description if missing)
+                            kept until you delete it
+
+${BOLD}Check${RST}
+  check [--test]            check the whole setup; --test also creates and
+                            removes a temporary snapshot to prove it works
+  verify N                  is snapshot N usable for a rollback?
+
+${BOLD}Undo${RST}
+  restore N PATH...         copy files/folders back from snapshot N
+  rollback N                replace the whole system with snapshot N (then reboot)
+
+${BOLD}Clean up${RST}
+  delete N...               delete snapshots (alias: rm)
+  cleanup                   run the automatic cleanup now
+  old [list|rm NAME]        previous systems kept by rollbacks (@rootfs.old-...)
+  space                     disk space
+
+${BOLD}Other${RST}
+  install                   (re)create ~/.local/bin/snap and tab completion
+  help [COMMAND]            this text, or details of one command
+  version
+
+${BOLD}Good to know${RST}
+  - Every apt install/remove/upgrade makes a snapshot BEFORE the change; only
+    the last 2 of those are kept. Their description is the apt command line.
+  - Snapshots made with "snap create" are never removed automatically.
+  - A snapshot covers / only (the @rootfs subvolume), not /data or other
+    separate subvolumes or partitions.
+
+${BOLD}Examples${RST}
+  snap create "before kernel experiment"
+  snap list
+  snap changes 5                 what changed since snapshot 5
+  snap restore 5 /etc/fstab      get one file back
+  snap verify 5 && snap rollback 5
+
+Full guide: 04-snap-usage.md
+EOF
+}
+
+usage_cmd() {
+  case $1 in
+    list|ls) cat <<EOF
+snap list
+  Shows number, type, date, cleanup algorithm and description.
+  Number 0 is the live system. Cleanup "number" = automatic (apt snapshots),
+  empty = manual, kept until you delete it.
+EOF
+;;
+    show|info) cat <<EOF
+snap show N
+  Shows snapper's info.xml for snapshot N and the Btrfs details
+  (creation time, read-only flag, UUIDs).
+EOF
+;;
+    changes|status) cat <<EOF
+snap changes N [M]
+  Lists files that differ between snapshot N and snapshot M (default: now).
+  Letters: + created, - deleted, c content changed, t type, p permissions,
+  u user, g group, x xattrs, a ACL. Long output? snap changes 5 | less
+EOF
+;;
+    diff) cat <<EOF
+snap diff N [M] FILE
+  Shows what changed inside one file between snapshot N and M (default: now).
+  Example: snap diff 5 /etc/fstab
+EOF
+;;
+    create|new|add) cat <<EOF
+snap create [DESCRIPTION...]
+  Makes a read-only snapshot of /. Without text it asks for a description.
+  Quotes are optional: snap create All configured
+  Manual snapshots have no cleanup algorithm, so they stay until you run
+  snap delete N. They never count against the "keep 2" apt limit.
+  The new snapshot is checked right after it is made.
+EOF
+;;
+    check) cat <<EOF
+snap check [--test]
+  Checks: snapper config, @snapshots mount, retention settings, timers,
+  apt hook, rollback script, free space.
+  --test also creates a temporary snapshot, verifies it and deletes it.
+EOF
+;;
+    verify) cat <<EOF
+snap verify N
+  Checks that snapshot N is a read-only subvolume, has fstab, systemd and
+  kernel modules, and warns about /boot being outside the snapshot.
+  It does not change anything.
+EOF
+;;
+    restore|undo) cat <<EOF
+snap restore N PATH...
+  Copies the given files/folders back from snapshot N into the live system
+  (snapper undochange N..0). It shows what would change and asks first.
+  Files created after the snapshot inside a restored folder are removed.
+  At least one PATH is required on purpose: without paths snapper would
+  revert the whole system on the running machine.
+EOF
+;;
+    rollback) cat <<EOF
+snap rollback N
+  Verifies snapshot N, then runs $ROLLBACK N. The current system is renamed
+  to @rootfs.old-DATE (nothing is lost) and replaced by a copy of snapshot N.
+  Reboot afterwards. See "snap old" to remove old systems later.
+EOF
+;;
+    delete|rm) cat <<EOF
+snap delete N [N...]
+  Deletes snapshots after showing their descriptions and asking.
+EOF
+;;
+    cleanup) cat <<EOF
+snap cleanup
+  Runs snapper's "number" cleanup now (keeps the newest 2 automatic snapshots).
+  Manual snapshots are not touched.
+EOF
+;;
+    old) cat <<EOF
+snap old               list previous systems left by rollbacks
+snap old rm NAME       delete one, e.g. snap old rm @rootfs.old-20260101-120000
+EOF
+;;
+    space|df) cat <<EOF
+snap space
+  Free space of / and Btrfs allocation, plus the number of snapshots.
+EOF
+;;
+    install) cat <<EOF
+snap install
+  Copies this script to $DEST, links it as ~/.local/bin/snap (your own home,
+  not root's) and adds tab completion for your user. Run it as your normal
+  user: bash ./snap install. Run it again if the link ever disappears.
+EOF
+;;
+    *) echo "No help for '$1'." >&2; usage_main >&2; return 1 ;;
+  esac
+}
+
+usage() { if [[ -n ${1:-} ]]; then usage_cmd "$1"; else usage_main; fi; }
+
+# ------------------------------------------------- parse, help, elevate
+cmd=${1:-help}
+shift || true
+
+case $cmd in
+  help|-h|--help) usage "${1:-}"; exit $? ;;
+  version|-V|--version) echo "snap $VERSION"; exit 0 ;;
+esac
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then usage "$cmd"; exit $?; fi
+
+if [[ $EUID -ne 0 ]]; then
+  exec sudo bash "$(readlink -f "${BASH_SOURCE[0]}")" "$cmd" "$@"
+fi
+
+command -v snapper >/dev/null || die "snapper is not installed"
+SNAPPER=(snapper --no-dbus -c "$CONF")
+DEV=$(findmnt -no SOURCE / | sed 's/\[.*//')
+FAILS=0
+WARNS=0
+
+# ------------------------------------------------------------- helpers
+confirm() { local a; read -rp "$1 [y/N] " a || return 1; [[ $a == [yY] || $a == [yY][eE][sS] ]]; }
+need_num() { [[ ${1:-} =~ ^[1-9][0-9]*$ ]] || die "Give a snapshot number (see: snap list)"; }
+need_snap() { [[ -d $SNAPDIR/$1/snapshot ]] || die "Snapshot $1 not found (see: snap list)"; }
+ok()   { echo "  ${GREEN}OK${RST}     $*"; }
+warn() { echo "  ${YELLOW}WARN${RST}   $*"; WARNS=$((WARNS + 1)); }
+bad()  { echo "  ${RED}FAIL${RST}   $*"; FAILS=$((FAILS + 1)); }
+summary() {
+  echo
+  if ((FAILS)); then echo "${RED}$FAILS problem(s), $WARNS warning(s)${RST}"; return 1
+  elif ((WARNS)); then echo "${YELLOW}No problems, $WARNS warning(s)${RST}"
+  else echo "${GREEN}All good${RST}"; fi
+}
+cfg() {
+  "${SNAPPER[@]}" get-config 2>/dev/null |
+    awk -F'|' -v k="$1" '{a=$1; b=$2; gsub(/[ \t]/,"",a); gsub(/[ \t]/,"",b); if (a==k) print b}'
+}
+snap_desc() { sed -n 's:.*<description>\(.*\)</description>.*:\1:p' "$SNAPDIR/$1/info.xml" 2>/dev/null; }
+mount_top() {
+  mkdir -p "$TOP"
+  if ! mountpoint -q "$TOP"; then
+    mount -o subvolid=5 "$DEV" "$TOP" || die "Cannot mount the Btrfs top level"
+    trap 'umount "$TOP" 2>/dev/null' EXIT
+  fi
+}
+
+verify_checks() {
+  local n=$1 s=$SNAPDIR/$1/snapshot mods run
+  [[ -f $SNAPDIR/$n/info.xml ]] && ok "snapper has metadata for it (info.xml)" || bad "info.xml missing"
+  btrfs subvolume show "$s" >/dev/null 2>&1 && ok "is a Btrfs subvolume" || bad "is not a Btrfs subvolume"
+  [[ $(btrfs property get -ts "$s" ro 2>/dev/null) == ro=true ]] && ok "read-only" || warn "not read-only (snapper normally makes them read-only)"
+  [[ $(findmnt -no FSROOT "$SNAPDIR" 2>/dev/null) == /@snapshots ]] && ok "$SNAPDIR is the @snapshots subvolume" || bad "$SNAPDIR is not the @snapshots subvolume"
+  [[ -s $s/etc/fstab ]] && ok "contains /etc/fstab" || bad "/etc/fstab missing"
+  [[ -s $s/etc/os-release ]] && ok "contains /etc/os-release" || bad "/etc/os-release missing"
+  if [[ -e $s/usr/lib/systemd/systemd || -e $s/lib/systemd/systemd ]]; then ok "contains systemd"; else bad "systemd missing, it could not boot"; fi
+  if grep -qE 'subvol=/?@rootfs' "$s/etc/fstab" 2>/dev/null; then ok "fstab mounts / from @rootfs (what rollback recreates)"; else warn "fstab does not mention subvol=@rootfs, check how / is mounted"; fi
+  mods=$(ls "$s/usr/lib/modules" 2>/dev/null | tr '\n' ' ')
+  if [[ -n $mods ]]; then ok "kernel modules for: $mods"; else bad "no kernel modules in the snapshot"; fi
+  run=$(uname -r)
+  if mountpoint -q /boot; then
+    if [[ " $mods" == *" $run "* ]]; then
+      ok "/boot is separate (not rolled back) but the running kernel $run is in the snapshot"
+    else
+      warn "/boot is separate and not rolled back; running kernel $run is NOT in this snapshot. After rollback pick a kernel from the list above in GRUB (see debian-09-recovery.md)"
+    fi
+  else
+    ok "/boot is part of / (kernels and initrd roll back with it)"
+  fi
+}
+
+# ------------------------------------------------------------ commands
+cmd_list() {
+  "${SNAPPER[@]}" list --columns number,type,date,cleanup,description 2>/dev/null || "${SNAPPER[@]}" list
+}
+
+cmd_show() {
+  need_num "${1:-}"; need_snap "$1"
+  echo "${BOLD}snapper info${RST}"; cat "$SNAPDIR/$1/info.xml"
+  echo; echo "${BOLD}btrfs${RST}"; btrfs subvolume show "$SNAPDIR/$1/snapshot"
+}
+
+cmd_changes() {
+  need_num "${1:-}"; need_snap "$1"
+  local m=${2:-0}
+  [[ $m == 0 ]] || { need_num "$m"; need_snap "$m"; }
+  "${SNAPPER[@]}" status "$1..$m"
+}
+
+cmd_diff() {
+  need_num "${1:-}"; need_snap "$1"
+  local n=$1 m=0 file
+  case $# in
+    2) file=$2 ;;
+    3) m=$2; file=$3; need_num "$m"; need_snap "$m" ;;
+    *) die "Usage: snap diff N [M] FILE" ;;
+  esac
+  "${SNAPPER[@]}" diff "$n..$m" "$(realpath -m "$file")"
+}
+
+cmd_create() {
+  local desc="$*" n
+  if [[ -z $desc ]]; then read -rp "Description: " desc || true; fi
+  [[ -n $desc ]] || die "A description is required"
+  n=$("${SNAPPER[@]}" create --type single --description "$desc" --print-number) || die "snapper could not create the snapshot"
+  echo "Created snapshot ${BOLD}$n${RST}: $desc"
+  echo "It is kept until you run: snap delete $n"
+  echo
+  verify_checks "$n"
+  summary
+}
+
+cmd_verify() {
+  need_num "${1:-}"; need_snap "$1"
+  echo "${BOLD}Snapshot $1${RST} - $(snap_desc "$1")"
+  verify_checks "$1"
+  summary
+}
+
+cmd_check() {
+  local n
+  echo "${BOLD}Setup${RST}"
+  [[ $(findmnt -no FSTYPE /) == btrfs ]] && ok "/ is Btrfs" || bad "/ is not Btrfs"
+  [[ -f /etc/snapper/configs/$CONF ]] && ok "snapper config '$CONF' exists" || bad "snapper config '$CONF' missing"
+  [[ $(findmnt -no FSROOT "$SNAPDIR" 2>/dev/null) == /@snapshots ]] && ok "$SNAPDIR is the @snapshots subvolume" || bad "$SNAPDIR is not the @snapshots subvolume"
+  [[ $(cfg TIMELINE_CREATE) == no ]] && ok "timeline snapshots are off" || warn "TIMELINE_CREATE is '$(cfg TIMELINE_CREATE)', expected no"
+  [[ $(cfg NUMBER_CLEANUP) == yes ]] && ok "automatic cleanup is on, keeps $(cfg NUMBER_LIMIT) apt snapshots" || warn "NUMBER_CLEANUP is not yes, snapshots will pile up"
+  [[ $(systemctl is-enabled snapper-cleanup.timer 2>/dev/null) == enabled ]] && ok "snapper-cleanup.timer enabled" || warn "snapper-cleanup.timer is not enabled"
+  for t in snapper-timeline.timer snapper-boot.timer; do
+    [[ $(systemctl is-enabled "$t" 2>/dev/null) == masked ]] && ok "$t masked" || warn "$t is not masked"
+  done
+  grep -q '^DISABLE_APT_SNAPSHOT="yes"' /etc/default/snapper 2>/dev/null && ok "Debian's own apt hook is disabled" || warn "DISABLE_APT_SNAPSHOT is not \"yes\" (double snapshots)"
+  [[ -f /etc/apt/apt.conf.d/81snapper-command ]] && ok "apt hook file 81snapper-command present" || bad "/etc/apt/apt.conf.d/81snapper-command missing (no snapshot before apt changes)"
+  if [[ -r $APT_HOOK ]]; then
+    bash -n "$APT_HOOK" && ok "$APT_HOOK present, syntax OK" || bad "$APT_HOOK has a syntax error"
+  else
+    bad "$APT_HOOK missing"
+  fi
+  [[ -f $ROLLBACK ]] && ok "$ROLLBACK present" || bad "$ROLLBACK missing"
+  local used; used=$(df --output=pcent / | tail -1 | tr -dc 0-9)
+  if [[ -n $used ]] && ((used >= 90)); then warn "/ is ${used}% full"; else ok "/ is ${used:-?}% full"; fi
+  ok "$(find "$SNAPDIR" -mindepth 1 -maxdepth 1 -regex '.*/[0-9]+' 2>/dev/null | wc -l) snapshot(s) stored"
+
+  if [[ ${1:-} == --test ]]; then
+    echo; echo "${BOLD}Live test${RST}"
+    n=$("${SNAPPER[@]}" create --type single --description "snap check (temporary)" --print-number 2>/dev/null) || n=
+    if [[ -n $n ]]; then
+      ok "created test snapshot $n"
+      verify_checks "$n"
+      "${SNAPPER[@]}" delete "$n" 2>/dev/null && ok "deleted test snapshot $n" || warn "could not delete test snapshot $n (snap delete $n)"
+    else
+      bad "snapper could not create a snapshot"
+    fi
+  else
+    echo; echo "Tip: snap check --test also proves that creating a snapshot works."
+  fi
+  summary
+}
+
+cmd_restore() {
+  need_num "${1:-}"; need_snap "$1"
+  local n=$1 p abs diffs="" out; shift
+  [[ $# -ge 1 ]] || die "Give at least one file or folder: snap restore N PATH..."
+  local paths=()
+  for p in "$@"; do paths+=("$(realpath -m "$p")"); done
+  out=$("${SNAPPER[@]}" status "$n..0")
+  for abs in "${paths[@]}"; do
+    diffs+=$(awk -v p="$abs" '{ f=$2; for (i=3;i<=NF;i++) f=f" "$i; if (f==p || index(f,p"/")==1) print }' <<< "$out")$'\n'
+  done
+  diffs=$(sed '/^$/d' <<< "$diffs")
+  [[ -n $diffs ]] || { echo "No differences between snapshot $n and now for: ${paths[*]}"; return 0; }
+  echo "Changes since snapshot $n (restoring reverses them):"
+  head -n 50 <<< "$diffs"
+  (( $(wc -l <<< "$diffs") > 50 )) && echo "... ($(wc -l <<< "$diffs") entries in total)"
+  confirm "Restore ${paths[*]} from snapshot $n?" || { echo "Cancelled."; return 0; }
+  "${SNAPPER[@]}" undochange "$n..0" "${paths[@]}"
+}
+
+cmd_rollback() {
+  need_num "${1:-}"; need_snap "$1"
+  [[ -f $ROLLBACK ]] || die "$ROLLBACK not found"
+  echo "${BOLD}Checking snapshot $1 first${RST} - $(snap_desc "$1")"
+  verify_checks "$1"
+  ((FAILS)) && die "Snapshot $1 failed its checks, not rolling back."
+  if ((WARNS)); then confirm "There are warnings above. Continue?" || { echo "Cancelled."; return 0; }; fi
+  echo
+  bash "$ROLLBACK" "$1"
+}
+
+cmd_delete() {
+  [[ $# -ge 1 ]] || die "Usage: snap delete N [N...]"
+  local n
+  for n in "$@"; do need_num "$n"; need_snap "$n"; done
+  echo "Will delete:"
+  for n in "$@"; do echo "  #$n  $(snap_desc "$n")"; done
+  confirm "Delete?" || { echo "Cancelled."; return 0; }
+  "${SNAPPER[@]}" delete "$@"
+}
+
+cmd_cleanup() { "${SNAPPER[@]}" cleanup number && echo "Cleanup done."; }
+
+cmd_old() {
+  mount_top
+  case ${1:-list} in
+    list)
+      local d found=0
+      echo "Previous systems left by rollbacks:"
+      for d in "$TOP"/@rootfs.old-*; do [[ -d $d ]] || continue; found=1; echo "  ${d##*/}"; done
+      ((found)) && echo "Delete one with: snap old rm NAME" || echo "  none"
+      ;;
+    rm)
+      local name=${2:-}
+      [[ $name =~ ^@rootfs\.old-[0-9]{8}-[0-9]{6}$ ]] || die "Give a name like @rootfs.old-20260101-120000 (see: snap old)"
+      [[ -d $TOP/$name ]] || die "$name not found"
+      [[ $(findmnt -no FSROOT /) == "/$name" ]] && die "$name is the running system"
+      confirm "Permanently delete $name (a whole previous system)?" || { echo "Cancelled."; return 0; }
+      btrfs subvolume delete "$TOP/$name"
+      ;;
+    *) die "Usage: snap old [list|rm NAME]" ;;
+  esac
+}
+
+cmd_space() {
+  df -h /
+  echo
+  btrfs filesystem usage -h /
+  echo
+  echo "Snapshots stored: $(find "$SNAPDIR" -mindepth 1 -maxdepth 1 -regex '.*/[0-9]+' 2>/dev/null | wc -l)"
+}
+
+cmd_install() {
+  local self user home bindir compdir
+  user=${SUDO_USER:-}
+  [[ -n $user && $user != root ]] || die "Run it as your normal user (it uses sudo itself): bash ./snap install"
+  home=$(getent passwd "$user" | cut -d: -f6)
+  [[ -d $home ]] || die "Cannot find the home directory of $user"
+  bindir=$home/.local/bin
+  # compdir=$home/.local/share/bash-completion/completions
+  compdir=/data/config/mapped/snap
+
+  self=$(readlink -f "${BASH_SOURCE[0]}")
+  mkdir -p "$(dirname "$DEST")"
+  [[ $self == "$DEST" ]] || install -m 755 "$self" "$DEST"
+
+  # link and completion are created as the user, so they are not owned by root
+  runuser -u "$user" -- mkdir -p "$bindir" "$compdir"
+  runuser -u "$user" -- ln -sf "$DEST" "$bindir/snap"
+  echo "complete -W \"$COMMANDS\" snap" | runuser -u "$user" -- tee "$compdir/snap" >/dev/null
+
+  echo "Installed: $bindir/snap -> $DEST"
+  echo "Tab completion: $compdir/snap (open a new shell; needs the bash-completion package)"
+  case ":$(runuser -u "$user" -- printenv PATH 2>/dev/null):" in
+    *":$bindir:"*) ;;
+    *) echo "Note: $bindir may not be in your PATH for new shells; check your ~/.profile" ;;
+  esac
+
+  runuser -u "$user" -- bash /data/config/bin/link-data.sh
+}
+
+case $cmd in
+  list|ls)            cmd_list "$@" ;;
+  show|info)          cmd_show "$@" ;;
+  changes|status)     cmd_changes "$@" ;;
+  diff)               cmd_diff "$@" ;;
+  create|new|add)     cmd_create "$@" ;;
+  check)              cmd_check "$@" ;;
+  verify)             cmd_verify "$@" ;;
+  restore|undo)       cmd_restore "$@" ;;
+  rollback)           cmd_rollback "$@" ;;
+  delete|rm)          cmd_delete "$@" ;;
+  cleanup)            cmd_cleanup "$@" ;;
+  old)                cmd_old "$@" ;;
+  space|df)           cmd_space "$@" ;;
+  install)            cmd_install "$@" ;;
+  *) echo "snap: unknown command '$cmd'" >&2; echo >&2; usage_main >&2; exit 1 ;;
+esac
+
