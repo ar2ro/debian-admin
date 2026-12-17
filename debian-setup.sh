@@ -34,7 +34,8 @@
 set -Eeuo pipefail
 
 KDE_PACKAGES=(kde-plasma-desktop plasma-nm sddm kcalc yakuake okular ark krdc mpv gwenview kcolorchooser)
-BASE_PACKAGES=(git vim curl tmux htop unzip tree jq acl fastfetch inotify-tools rsync btrfs-progs rsync gnupg ca-certificates systemd-zram-generator)
+BASE_PACKAGES=(git vim curl tmux htop unzip tree jq acl fastfetch inotify-tools rsync btrfs-progs rsync gnupg ca-certificates systemd-zram-generator pv)
+# pv (added late): used by bak -> give a visual indication of how quickly data is passing through
 
 STEPS=(base subvolumes mounts snapshots selftest_run selftest_check system_config clean_snapshot
        kde_install flatpak podman apps_check final
@@ -358,6 +359,22 @@ check_base_state() {
 # Every step can be run again safely. A step that needs a reboot sets REBOOT=1.
 
 step_base() {   # debian-02: update, tools, zram, compression on /
+  say "Configuring backup Debian repository"
+  cat <<'EOF' | sudo tee /etc/apt/sources.list.d/debian-backup.sources >/dev/null
+Types: deb deb-src
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: main non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb deb-src
+URIs: http://deb.debian.org/debian-security
+Suites: trixie-security
+Components: main non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+  sudo chmod 644 /etc/apt/sources.list.d/debian-backup.sources
+  
   say "Updating the system and installing the base tools"
   apt_get update
   apt_get full-upgrade
