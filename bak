@@ -1,0 +1,1487 @@
+#!/bin/bash
+# bak - snapshot @data / @home and copy the snapshots to backup targets
+# (an external Btrfs drive, other Linux machines over ssh) with btrfs send/receive.
+# Install:  bash ./bak install        Help:  bak help
+# Full guide: 05-bak-usage.md
+set -u
+export LC_ALL=C.UTF-8
+
+VERSION=1.0
+# The BAK_* variables are for testing; normally leave them alone.
+CONF=${BAK_CONF:-/data/admin/bak.conf}
+BAKDIR=${BAK_DIR:-/.backups}
+CACHE=$BAKDIR/.cache
+TOP=${BAK_TOP:-/run/btrfs-top}
+DEST=${BAK_DEST:-/data/admin/bak}
+SSH_DIR=${BAK_SSH_DIR:-/data/admin/bak-ssh}
+LOCK=/run/bak.lock
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+VOLS=(data home)
+declare -A VOL_PATH=([data]=/data [home]=/home)
+COMMANDS="backup snap send list ls prune delete rm report history restore check init keygen old install help version"
+
+if [[ -t 1 ]]; then
+  BOLD=$'\e[1m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; RED=$'\e[31m'; RST=$'\e[0m'
+else
+  BOLD=; GREEN=; YELLOW=; RED=; RST=
+fi
+
+die() { echo "${RED}bak: $*${RST}" >&2; exit 1; }
+
+# ---------------------------------------------------------------- help
+usage_main() {
+cat <<EOF
+${BOLD}bak${RST} - back up @data and @home with Btrfs snapshots
+
+${BOLD}Usage:${RST} bak COMMAND [OPTIONS]        (sudo is added automatically)
+
+${BOLD}Everyday${RST}
+  backup [--vol V] [--to T] [-m "text"]   snapshot + send + tidy up (the usual command)
+  list   [--vol V] [--cached]             what exists, where it is, comments
+  restore                                 guided restore (files, or a whole volume)
+  history TEXT                            when was a file added, changed, deleted?
+  report                                  create missing change reports
+
+${BOLD}Steps on their own${RST}
+  snap   [--vol V] [-m "text"]            snapshot only, nothing is sent
+  send   [--vol V] [--to T]               send what a target is missing, then prune
+  prune  [--vol V] [--to T]               apply the retention rules now
+  delete NAME... --from WHERE             delete snapshots (also pinned ones)
+
+${BOLD}Setup and checks${RST}
+  init                      one-time: create the @backups subvolume and a sample config
+  keygen                    create the ssh key used for network targets
+  check [--test]            check the setup; --test proves send/receive on every target
+  old [list|rm NAME]        previous volumes left behind by a volume restore
+  install                   (re)create ~/.local/bin/bak and tab completion
+  help [COMMAND]  |  version
+
+${BOLD}Options${RST}
+  --vol, -v V        data, home, data,home or all             (default: all)
+  --to, -t T         target name(s) from the config, or all   (optional with one target)
+  --comment, -m TXT  a comment PINS the snapshot: it is never removed automatically
+  --dry-run, -n      show what would happen, change nothing
+
+${BOLD}Good to know${RST}
+  - A snapshot lives on this disk until it has been sent; the copies on your
+    targets are the backup. Local snapshots are kept only as long as they are
+    needed for the next incremental send.
+  - No comment = regular snapshot, thinned out by the retention rules (see
+    "bak help prune"). With a comment = pinned, kept until "bak delete".
+  - Only @data and @home. The system itself is covered by "snap".
+
+${BOLD}Examples${RST}
+  bak backup --to disk
+  bak backup --vol data -m "before reorganizing" --to disk,nas
+  bak list
+  bak restore
+  bak check --test
+
+Full guide: 05-bak-usage.md
+EOF
+}
+
+usage_cmd() {
+  case $1 in
+    backup) cat <<EOF
+bak backup [--vol data,home|all] [--to NAME[,NAME]|all] [--comment "text"] [--dry-run]
+  The usual command. For each volume it makes a read-only snapshot, sends every
+  snapshot the target is missing (incrementally when possible), applies the
+  retention rules on the target and deletes local snapshots that are no longer
+  needed.
+  --comment pins the snapshot: it is kept until you run "bak delete".
+  Without --comment the snapshot is regular and follows the retention rules.
+  --to is optional when only one target is configured. With --to all, targets
+  that are not reachable (drive unplugged, machine off) are skipped.
+EOF
+;;
+    snap) cat <<EOF
+bak snap [--vol data,home|all] [--comment "text"] [--dry-run]
+  Makes the snapshot(s) on this disk only. Nothing is sent; "bak send" or the
+  next "bak backup" sends them.
+EOF
+;;
+    send) cat <<EOF
+bak send [--vol data,home|all] [--to NAME[,NAME]|all] [--dry-run]
+  Sends all local snapshots that the target does not have yet (oldest first),
+  then prunes the target and the local copies. Makes no new snapshot.
+EOF
+;;
+    list|ls) cat <<EOF
+bak list [--vol data,home|all] [--cached]
+  Shows every snapshot (local and on each target) with kind, comment and where
+  it exists. Unreachable targets are shown from the last list that was seen
+  (marked with *). --cached does not contact the targets at all.
+EOF
+;;
+    prune) cat <<EOF
+bak prune [--vol data,home|all] [--to NAME[,NAME]|all] [--dry-run]
+  Applies the retention rules to REGULAR snapshots on the targets (pinned ones
+  are never touched):
+    one per day for the last keep_daily days (default 7),
+    one per week for keep_weekly weeks (default 4),
+    one per month for keep_monthly months (default 6).
+  The newest snapshot and the one used for the next incremental send always stay.
+  Then removes local snapshots that are no longer needed.
+EOF
+;;
+    delete|rm) cat <<EOF
+bak delete NAME... --from local|NAME[,NAME]|all
+  Deletes snapshots by name (copy the names from "bak list"). This is the only
+  way to remove pinned snapshots. Shows what will go and asks first.
+EOF
+;;
+    history) cat <<EOF
+bak history TEXT [--vol data,home] [--to NAME]
+  Searches the change reports (NAME.changes.txt, next to each snapshot on the
+  target) for TEXT in a path. The date shown is the backup that first saw the
+  change, so it happened between the previous backup and that date.
+EOF
+;;
+    report) cat <<EOF
+bak report [--vol data,home] [--to NAME]
+  Writes the change reports that are missing on a target, for example for
+  backups made before reports existed. New backups get theirs automatically.
+EOF
+;;
+    restore) cat <<EOF
+bak restore [--vol V] [--from local|NAME] [--snap SNAPSHOT] [--mode files|volume]
+            [--path P]... [--in-place | --to-dir DIR] [--yes] [--conf FILE]
+  Guided restore; anything you leave out is asked.
+  files   copies files back from the chosen snapshot. By default into a new
+          folder (VOLUME/restore-SNAPSHOT) so you can look first; --in-place
+          copies straight into the live volume (files with the same path are
+          overwritten, nothing is deleted). --path restores only that file or
+          folder (relative to the volume, repeatable).
+  volume  replaces the whole @data / @home with the snapshot (wiped disk,
+          reinstall). The current one is kept as @data.old-DATE. Reboot after.
+  --conf FILE  use another config, e.g. the copy on the drive when /data is gone:
+          sudo bash /mnt/drive/bak/bak restore --conf /mnt/drive/bak/bak.conf
+EOF
+;;
+    check) cat <<EOF
+bak check [--test]
+  Checks config, mounts, tools, targets, free space and how old the last
+  backups are. --test also sends two tiny test snapshots (one full, one
+  incremental) to every reachable target and deletes them again.
+EOF
+;;
+    init) cat <<EOF
+bak init
+  One-time setup: creates the @backups subvolume (where local snapshots live,
+  outside any rollback), adds its fstab line, mounts it and writes a sample
+  config to $CONF if there is none.
+EOF
+;;
+    keygen) cat <<EOF
+bak keygen
+  Creates the ssh key used for network targets in $SSH_DIR and prints the
+  public key and what to do with it on the other machine.
+EOF
+;;
+    old) cat <<EOF
+bak old               list previous volumes left behind by a volume restore
+bak old rm NAME       delete one, e.g. bak old rm @data.old-20260101-120000
+EOF
+;;
+    install) cat <<EOF
+bak install
+  Copies this script to $DEST, links it as ~/.local/bin/bak (your own home,
+  not root's) and adds tab completion. Run it as your normal user.
+EOF
+;;
+    *) echo "No help for '$1'." >&2; usage_main >&2; return 1 ;;
+  esac
+}
+
+usage() { if [[ -n ${1:-} ]]; then usage_cmd "$1"; else usage_main; fi; }
+
+# ------------------------------------------------- parse, help, elevate
+cmd=${1:-help}
+shift || true
+
+case $cmd in
+  help|-h|--help) usage "${1:-}"; exit $? ;;
+  version|-V|--version) echo "bak $VERSION"; exit 0 ;;
+esac
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then usage "$cmd"; exit $?; fi
+
+if [[ $EUID -ne 0 ]]; then
+  exec sudo bash "$SELF" "$cmd" "$@"
+fi
+
+# Keep the computer awake during long operations: a suspend in the middle of a
+# transfer can break it. Only when systemd's inhibitor really works here.
+case $cmd in
+  backup|send|restore|prune|check)
+    if [[ -z ${BAK_INHIBITED:-} ]] && command -v systemd-inhibit >/dev/null 2>&1 &&
+       systemd-inhibit --what=sleep:idle --who=bak --why="bak" true >/dev/null 2>&1; then
+      export BAK_INHIBITED=1
+      exec systemd-inhibit --what=sleep:idle --who=bak --why="bak $cmd in progress" bash "$SELF" "$cmd" "$@"
+    fi ;;
+esac
+
+# -------------------------------------------------------------- state
+DRY=0
+FAILS=0
+WARNS=0
+TOP_MOUNTED=0
+T_WHY=""
+FETCHED_NEW=0
+PICK=0
+declare -A SNAPS=()      # "who|vol" -> lines "name|ident|complete|comment"
+declare -A SRC_STATE=()  # target -> live | cached | none
+declare -A READY=() WHY=()
+declare -A VIRT=()       # dry-run: vol -> virtual new snapshot line
+declare -A LI=() TI=()   # name -> identity (local / target), complete ones only
+declare -A KEEP=()
+KEEP_D=7; KEEP_W=4; KEEP_M=6; WARN_DAYS=7; ALLOW_SAME_FS=no; PROGRESS=yes
+SSH_KEY=$SSH_DIR/id_ed25519
+SSH_EXTRA=""
+TARGETS=()
+declare -A TLOC=()
+SSH_OPTS=()
+
+if command -v pv >/dev/null 2>&1 && [[ -t 2 ]]; then PV=(pv -pterb); else PV=(cat); fi
+
+# ------------------------------------------------------------- helpers
+ok()   { echo "  ${GREEN}OK${RST}     $*"; }
+warn() { echo "  ${YELLOW}WARN${RST}   $*"; WARNS=$((WARNS + 1)); }
+bad()  { echo "  ${RED}FAIL${RST}   $*"; FAILS=$((FAILS + 1)); }
+summary() {
+  echo
+  if ((FAILS)); then echo "${RED}$FAILS problem(s), $WARNS warning(s)${RST}"; return 1
+  elif ((WARNS)); then echo "${YELLOW}No problems, $WARNS warning(s)${RST}"
+  else echo "${GREEN}All good${RST}"; fi
+}
+confirm() { local a; read -rp "$1 [y/N] " a || return 1; [[ $a == [yY] || $a == [yY][eE][sS] ]]; }
+pick() { # pick PROMPT ITEM...  -> PICK = index (0-based); return 1 when cancelled
+  local prompt=$1 i ans; shift
+  local -a items=("$@")
+  for i in "${!items[@]}"; do printf '  %2d) %s\n' $((i + 1)) "${items[i]}"; done
+  while true; do
+    read -rp "$prompt [1-${#items[@]}, q = cancel] " ans || return 1
+    [[ $ans == q ]] && return 1
+    if [[ $ans =~ ^[0-9]+$ ]] && ((ans >= 1 && ans <= ${#items[@]})); then PICK=$((ans - 1)); return 0; fi
+  done
+}
+cleanup_top() { if ((TOP_MOUNTED)); then umount "$TOP" 2>/dev/null; fi; }
+trap cleanup_top EXIT
+
+mount_top() { # mount_top [MOUNTPOINT-ON-THE-SAME-DISK]
+  mkdir -p "$TOP"
+  if ! mountpoint -q "$TOP"; then
+    local dev; dev=$(findmnt -no SOURCE "${1:-$BAKDIR}" | sed 's/\[.*//')
+    [[ -b $dev ]] || die "Cannot find the Btrfs device behind ${1:-$BAKDIR}"
+    mount -o subvolid=5 "$dev" "$TOP" || die "Cannot mount the Btrfs top level"
+    TOP_MOUNTED=1
+  fi
+}
+
+# --------------------------------------------------------------- config
+build_ssh_opts() {
+  local -a extra=()
+  read -ra extra <<< "$SSH_EXTRA"
+  SSH_OPTS=(-T -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -i "$SSH_KEY"
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" -o StrictHostKeyChecking=accept-new
+            "${extra[@]}")
+}
+
+load_config() {
+  [[ -r $CONF ]] || { build_ssh_opts; return 1; }
+  local line key rest name loc extra
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    read -r key rest <<< "$line"
+    [[ -n $key ]] || continue
+    case $key in
+      target)
+        read -r name loc extra <<< "$rest"
+        [[ $name =~ ^[a-z0-9_-]+$ && $name != local && $name != all ]] ||
+          die "$CONF: bad target name '$name' (letters, digits, - and _; not 'local' or 'all')"
+        [[ -n $loc && -z $extra ]] || die "$CONF: target '$name' needs exactly one location"
+        [[ -z ${TLOC[$name]:-} ]] || die "$CONF: target '$name' is defined twice"
+        [[ $loc == /* || $loc == *:/* ]] || die "$CONF: target '$name': use /path for a drive or [user@]host:/path for ssh"
+        TARGETS+=("$name"); TLOC[$name]=$loc ;;
+      keep_daily|keep_weekly|keep_monthly|warn_days)
+        [[ $rest =~ ^[0-9]+$ ]] || die "$CONF: $key needs a number"
+        case $key in
+          keep_daily) KEEP_D=$rest ;; keep_weekly) KEEP_W=$rest ;;
+          keep_monthly) KEEP_M=$rest ;; warn_days) WARN_DAYS=$rest ;;
+        esac ;;
+      allow_same_fs) [[ $rest == yes || $rest == no ]] || die "$CONF: allow_same_fs is yes or no"; ALLOW_SAME_FS=$rest ;;
+      progress) [[ $rest == yes || $rest == no ]] || die "$CONF: progress is yes or no"; PROGRESS=$rest ;;
+      ssh_key) SSH_KEY=$rest ;;
+      ssh_extra) SSH_EXTRA=$rest ;;
+      *) die "$CONF: unknown option '$key'" ;;
+    esac
+  done < "$CONF"
+  [[ $PROGRESS == no ]] && PV=(cat)
+  build_ssh_opts
+}
+
+need_targets() {
+  ((${#TARGETS[@]})) && return 0
+  if [[ -r $CONF ]]; then die "No targets in $CONF. Add a 'target' line (see: bak help)"; fi
+  die "No config at $CONF. Run 'bak init' first. If /data was wiped, use the copy kept on your backup drive: bak restore --conf /path/to/drive/bak/bak.conf"
+}
+
+# ---------------------------------------------------------------- targets
+t_kind() { [[ ${TLOC[$1]} == /* ]] && echo local || echo ssh; }
+t_path() { local l=${TLOC[$1]}; if [[ $l == /* ]]; then echo "$l"; else echo "${l#*:}"; fi; }
+t_host() { local l=${TLOC[$1]}; echo "${l%%:*}"; }
+t_user() { local h; h=$(t_host "$1"); if [[ $h == *@* ]]; then echo "${h%@*}"; else echo root; fi; }
+
+t_exec() { # t_exec TARGET cmd args...  runs as the login user on the target; stdin passes through
+  local t=$1; shift
+  if [[ $(t_kind "$t") == local ]]; then "$@"
+  else ssh "${SSH_OPTS[@]}" "$(t_host "$t")" "$(printf '%q ' "$@")"; fi
+}
+t_btrfs() { # t_btrfs TARGET args...  btrfs as root on the target
+  local t=$1; shift
+  if [[ $(t_kind "$t") == local ]]; then btrfs "$@"
+  else
+    local cmd; cmd=$(printf '%q ' btrfs "$@")
+    [[ $(t_user "$t") == root ]] || cmd="sudo -n $cmd"
+    ssh "${SSH_OPTS[@]}" "$(t_host "$t")" "$cmd"
+  fi
+}
+
+t_ready() { # t_ready TARGET -> 0 if usable, else T_WHY explains
+  local t=$1 base err
+  if [[ -n ${READY[$t]:-} ]]; then T_WHY=${WHY[$t]}; return "$((1 - READY[$t]))"; fi
+  base=$(t_path "$t")
+  READY[$t]=0; T_WHY=""
+  if [[ $(t_kind "$t") == local ]]; then
+    if [[ ! -d $base ]]; then T_WHY="$base does not exist (is the drive plugged in and mounted?)"
+    elif [[ $(findmnt -no FSTYPE -T "$base" 2>/dev/null) != btrfs ]]; then T_WHY="$base is not on a Btrfs filesystem (drive not mounted?)"
+    elif [[ $ALLOW_SAME_FS != yes && $(findmnt -no UUID -T "$base" 2>/dev/null) == "$(findmnt -no UUID "$BAKDIR" 2>/dev/null)" ]]; then
+      T_WHY="$base is on the same disk as your data, so it would not protect anything (use another drive)"
+    else READY[$t]=1; fi
+  else
+    if ! err=$(t_exec "$t" true 2>&1); then err=${err//$'\r'/}; T_WHY="cannot log in over ssh: ${err##*$'\n'}"
+    elif ! t_exec "$t" test -d "$base" 2>/dev/null; then T_WHY="$base does not exist on the remote machine"
+    elif [[ $(t_exec "$t" stat -f -c %T "$base" 2>/dev/null) != btrfs ]]; then T_WHY="$base is not on Btrfs on the remote machine"
+    elif ! t_btrfs "$t" --version >/dev/null 2>&1; then T_WHY="'sudo btrfs' does not work on the remote machine (needs passwordless sudo for btrfs)"
+    else READY[$t]=1; fi
+  fi
+  WHY[$t]=$T_WHY
+  return "$((1 - READY[$t]))"
+}
+
+# ---------------------------------------------------------- snapshot names
+# data.20260111T103000        regular
+# data-keep.20260111T103000   pinned (made with a comment)
+NAME_RE='^([a-z]+)(-keep)?\.([0-9]{8}T[0-9]{6})(_[0-9]+)?$'
+snap_ts()   { [[ $1 =~ $NAME_RE ]] && echo "${BASH_REMATCH[3]}${BASH_REMATCH[4]}"; }
+snap_vol()  { [[ $1 =~ $NAME_RE ]] && echo "${BASH_REMATCH[1]}"; }
+is_pinned() { [[ $1 =~ $NAME_RE && -n ${BASH_REMATCH[2]} ]]; }
+ts_epoch()  { local t=${1:0:15}; date -d "${t:0:4}-${t:4:2}-${t:6:2} ${t:9:2}:${t:11:2}:${t:13:2}" +%s; }
+snap_epoch() { ts_epoch "$(snap_ts "$1")"; }
+snap_date() { date -d "@$(snap_epoch "$1")" '+%Y-%m-%d %H:%M'; }
+
+# ------------------------------------------------------ scanning snapshots
+# Runs on the machine that holds the snapshots; prints S|name|uuid|received|flags and C|name|comment.
+SCAN_SH=$(cat <<'EOS'
+cd "$1" 2>/dev/null || exit 0
+B="btrfs"; [ "${2:-}" = sudo ] && B="sudo -n btrfs"
+for d in *; do
+  [ -d "$d" ] && [ ! -L "$d" ] || continue
+  out=$($B subvolume show "$d" 2>/dev/null) || continue
+  u=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*UUID:[[:space:]]*//p' | head -n1)
+  r=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*Received UUID:[[:space:]]*//p' | head -n1)
+  f=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*Flags:[[:space:]]*//p' | head -n1)
+  echo "S|$d|$u|$r|$f"
+done
+for c in *.comment; do
+  [ -f "$c" ] || continue
+  printf 'C|%s|%s\n' "${c%.comment}" "$(head -n1 "$c" | tr -d '\r')"
+done
+EOS
+)
+
+scan_dir() { # scan_dir WHO DIR VOL -> lines "name|ident|complete|comment", oldest first
+  local who=$1 dir=$2 vol=$3 raw line rest n u r f txt kind ident comp sudo=""
+  local -A cm=()
+  local -a rows=()
+  if [[ $who == local || $(t_kind "$who") == local ]]; then
+    raw=$(printf '%s\n' "$SCAN_SH" | bash -s -- "$dir") || return 1
+  else
+    [[ $(t_user "$who") == root ]] || sudo=sudo
+    raw=$(printf '%s\n' "$SCAN_SH" | t_exec "$who" bash -s -- "$dir" "$sudo") || return 1
+  fi
+  while IFS= read -r line; do
+    case $line in
+      S\|*)
+        IFS='|' read -r kind n u r f <<< "$line"
+        [[ $(snap_vol "$n") == "$vol" ]] || continue
+        ident=$r; if [[ -z $ident || $ident == - ]]; then ident=$u; fi
+        comp=0; [[ $f == *readonly* ]] && comp=1
+        rows+=("$(snap_ts "$n")|$n|$ident|$comp") ;;
+      C\|*)
+        rest=${line#C|}; n=${rest%%|*}; txt=${rest#*|}; cm[$n]=$txt ;;
+    esac
+  done <<< "$raw"
+  ((${#rows[@]})) || return 0
+  while IFS='|' read -r _ n ident comp; do
+    echo "$n|$ident|$comp|${cm[$n]:-}"
+  done < <(printf '%s\n' "${rows[@]}" | sort -t'|' -k1,1)
+}
+
+dir_of() { if [[ $1 == local ]]; then echo "$BAKDIR/$2"; else echo "$(t_path "$1")/$2"; fi; }
+
+load_live() { # load_live WHO VOL
+  local out
+  if out=$(scan_dir "$1" "$(dir_of "$1" "$2")" "$2"); then SNAPS["$1|$2"]=$out; return 0; fi
+  return 1
+}
+load_local() { # local snapshots, plus the virtual one in a dry run
+  load_live local "$1" || die "Cannot read $BAKDIR/$1 (run: bak init)"
+  if [[ -n ${VIRT[$1]:-} ]]; then SNAPS["local|$1"]+="${SNAPS["local|$1"]:+$'\n'}${VIRT[$1]}"; fi
+}
+cache_save() { # cache_save TARGET VOL
+  local n i c cm
+  mkdir -p "$CACHE" 2>/dev/null || return 0
+  { while IFS='|' read -r n i c cm; do [[ -n $n && $c == 1 ]] && echo "$n|$i|$cm"; done <<< "${SNAPS[$1|$2]:-}"; } > "$CACHE/$1.$2"
+}
+cache_load() { # cache_load TARGET VOL -> 0 if a cache exists
+  local f=$CACHE/$1.$2 n i cm out=""
+  [[ -f $f ]] || { SNAPS["$1|$2"]=""; return 1; }
+  while IFS='|' read -r n i cm; do [[ -n $n ]] && out+="${out:+$'\n'}$n|$i|1|$cm"; done < "$f"
+  SNAPS["$1|$2"]=$out
+}
+refresh_target() { # refresh_target TARGET VOL...  live when reachable, else the cached list
+  local t=$1 vol; shift
+  SRC_STATE[$t]=none
+  if t_ready "$t"; then
+    for vol in "$@"; do
+      if load_live "$t" "$vol"; then cache_save "$t" "$vol"; else SNAPS["$t|$vol"]=""; fi
+    done
+    SRC_STATE[$t]=live
+  else
+    for vol in "$@"; do cache_load "$t" "$vol" && SRC_STATE[$t]=cached; done
+  fi
+}
+
+fill_maps() { # fill_maps TARGET VOL -> LI (local) and TI (target): name -> identity, complete only
+  local n i c cm
+  LI=(); TI=()
+  while IFS='|' read -r n i c cm; do [[ -n $n && $c == 1 ]] && LI[$n]=$i; done <<< "${SNAPS[local|$2]:-}"
+  while IFS='|' read -r n i c cm; do [[ -n $n && $c == 1 ]] && TI[$n]=$i; done <<< "${SNAPS[$1|$2]:-}"
+}
+common_names() { # names in both LI and TI with the same identity, oldest first
+  local n i c cm vol=$1
+  while IFS='|' read -r n i c cm; do
+    [[ -n $n && $c == 1 && -n ${TI[$n]:-} && ${TI[$n]} == "$i" ]] && echo "$n"
+  done <<< "${SNAPS[local|$vol]:-}"
+}
+best_parent() { # best_parent NAME VOL -> the common snapshot closest in time (or nothing)
+  local name=$1 c e d best="" bd=-1
+  e=$(snap_epoch "$name")
+  for c in "${!LI[@]}"; do
+    [[ $c != "$name" && -n ${TI[$c]:-} && ${TI[$c]} == "${LI[$c]}" ]] || continue
+    d=$(( e - $(snap_epoch "$c") )); ((d < 0)) && d=$((-d))
+    if ((bd < 0 || d < bd)); then best=$c; bd=$d; fi
+  done
+  echo "$best"
+}
+
+# ------------------------------------------------------------ change reports
+# NAME.changes.txt next to each snapshot on a target: what differs from the
+# snapshot before it. Kept when the snapshot is pruned or deleted (history).
+REPORT_PY=$(cat <<'EOPY'
+import os, stat, sys, time
+
+old_dir, new_dir, name, prev, comment = sys.argv[1:6]
+
+def scan(root):
+    found, errors, stack = {}, [], [""]
+    while stack:
+        rel = stack.pop()
+        try:
+            with os.scandir(os.path.join(root, rel)) as entries:
+                for e in entries:
+                    path = os.path.join(rel, e.name)
+                    s = e.stat(follow_symlinks=False)
+                    link = os.readlink(e.path) if stat.S_ISLNK(s.st_mode) else ""
+                    found[path] = (s, link)
+                    if stat.S_ISDIR(s.st_mode):
+                        stack.append(path)
+        except OSError as err:
+            errors.append("%s: %s" % (rel or ".", err.strerror))
+    return found, errors
+
+def show(p):  # one line per file, whatever its name contains
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in p)
+
+def size(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024:
+            return ("%d %s" if unit == "B" else "%.1f %s") % (n, unit)
+        n /= 1024
+    return "%.1f TiB" % n
+
+def when(s):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(s.st_mtime))
+
+def isdir(item):
+    return stat.S_ISDIR(item[0].st_mode)
+
+def label(p, item):
+    return show(p) + ("/" if isdir(item) else "")
+
+def info(item):
+    if isdir(item):
+        return "folder"
+    return "%s, last changed %s" % (size(item[0].st_size), when(item[0]))
+
+new, errors = scan(new_dir)
+old = {}
+if old_dir:
+    old, more = scan(old_dir)
+    errors += more
+
+gone = set(old) - set(new)
+came = set(new) - set(old)
+
+# moved or renamed: same inode, type, and (same size and time, or same name)
+by_inode = {}
+for p in sorted(gone):
+    by_inode.setdefault(old[p][0].st_ino, []).append(p)
+moved = {}
+for p in sorted(came):
+    s = new[p][0]
+    for q in by_inode.get(s.st_ino, []):
+        o = old[q][0]
+        same_time = o.st_mtime_ns == s.st_mtime_ns
+        if stat.S_IFMT(o.st_mode) != stat.S_IFMT(s.st_mode):
+            continue
+        if stat.S_ISDIR(s.st_mode):
+            ok = same_time or os.path.basename(p) == os.path.basename(q)
+        else:
+            ok = same_time and o.st_size == s.st_size
+        if ok:
+            moved[p] = q
+            by_inode[s.st_ino].remove(q)
+            break
+
+came -= set(moved)
+gone -= set(moved.values())
+
+modified, meta = [], []
+for p in sorted(set(new) & set(old)):
+    (o, olink), (s, link) = old[p], new[p]
+    if stat.S_IFMT(o.st_mode) != stat.S_IFMT(s.st_mode):
+        gone.add(p)
+        came.add(p)
+    elif stat.S_ISDIR(s.st_mode):
+        if (o.st_mode, o.st_uid, o.st_gid) != (s.st_mode, s.st_uid, s.st_gid):
+            meta.append(p)
+    elif olink != link or o.st_size != s.st_size or o.st_mtime_ns != s.st_mtime_ns:
+        modified.append(p)
+    elif (o.st_mode, o.st_uid, o.st_gid) != (s.st_mode, s.st_uid, s.st_gid):
+        meta.append(p)
+
+def total(tree, paths):
+    return size(sum(tree[p][0].st_size for p in paths if not isdir(tree[p])))
+
+def files(tree, paths):
+    return sum(1 for p in paths if not isdir(tree[p]))
+
+out = ["CHANGES IN %s" % name,
+       "Comment       : %s" % (show(comment) or "(none)"),
+       "Compared with : %s" % (prev or "nothing (first report: everything is listed as ADDED)"),
+       "",
+       "Files deleted : %d (%s)" % (files(old, gone), total(old, gone)),
+       "Files added   : %d (%s)" % (files(new, came), total(new, came)),
+       "Files modified: %d" % len(modified),
+       "Moved/renamed : %d" % len(moved),
+       "Permissions/owner only: %d" % len(meta)]
+if errors:
+    out += ["", "INCOMPLETE, could not read:"] + ["  " + show(e) for e in errors]
+out.append("")
+out += ["DELETED   %s   (%s)" % (label(p, old[p]), info(old[p])) for p in sorted(gone)]
+out += ["MOVED     %s  ->  %s" % (label(moved[p], old[moved[p]]), label(p, new[p])) for p in sorted(moved, key=moved.get)]
+out += ["MODIFIED  %s   (%s -> %s, changed %s)" % (show(p), size(old[p][0].st_size), size(new[p][0].st_size), when(new[p][0])) for p in modified]
+out += ["ADDED     %s   (%s)" % (label(p, new[p]), info(new[p])) for p in sorted(came)]
+out += ["METADATA  %s" % label(p, new[p]) for p in meta]
+sys.stdout.buffer.write(("\n".join(out) + "\n").encode("utf-8", "backslashreplace"))
+EOPY
+)
+
+write_report() { # write_report TARGET VOL NAME   (needs fill_maps; never fails the backup)
+  local t=$1 vol=$2 name=$3 c prev="" root old="" comment="" dest tmp
+  command -v python3 >/dev/null 2>&1 || { warn "python3 missing, no change report for $name"; return 1; }
+  for c in "${!TI[@]}"; do
+    [[ $(snap_ts "$c") < $(snap_ts "$name") ]] || continue
+    if [[ -z $prev || $(snap_ts "$c") > $(snap_ts "$prev") ]]; then prev=$c; fi
+  done
+  # read the local snapshots when both are here, else the ones on the drive
+  if [[ ${LI[$name]:-} == "${TI[$name]}" && ( -z $prev || ${LI[$prev]:-} == "${TI[$prev]}" ) ]]; then root=$BAKDIR/$vol
+  elif [[ $(t_kind "$t") == local ]]; then root=$(t_path "$t")/$vol
+  else warn "$t: no change report for $name (the snapshots to compare are not on this disk)"; return 1; fi
+  [[ -n $prev ]] && old=$root/$prev
+  dest=$(t_path "$t")/$vol/$name
+  if is_pinned "$name"; then comment=$(t_exec "$t" cat "$dest.comment" 2>/dev/null); fi
+  echo "  writing change report for $name ..."
+  tmp=$(mktemp) || return 1
+  if python3 -I -c "$REPORT_PY" "$old" "$root/$name" "$name" "$prev" "$comment" > "$tmp" &&
+     t_exec "$t" tee "$dest.changes.txt" < "$tmp" >/dev/null; then rm -f "$tmp"
+  else rm -f "$tmp"; warn "$t: could not write the change report for $name"; return 1; fi
+}
+
+cmd_report() { # create the reports that are missing, oldest first
+  parse_flags "$@"; load_config; select_vols; select_targets all; require_bakdir
+  local t vol n made
+  for t in "${SEL_TARGETS[@]}"; do
+    if ! t_ready "$t"; then warn "$t: $T_WHY"; continue; fi
+    echo "${BOLD}Target $t${RST}"
+    for vol in "${SEL_VOLS[@]}"; do
+      load_local "$vol"
+      load_live "$t" "$vol" || { warn "$t: cannot read $vol"; continue; }
+      fill_maps "$t" "$vol"
+      made=0
+      while IFS= read -r n; do
+        [[ -n $n ]] || continue
+        t_exec "$t" test -f "$(t_path "$t")/$vol/$n.changes.txt" && continue
+        write_report "$t" "$vol" "$n" && made=$((made + 1))
+      done < <(for n in "${!TI[@]}"; do echo "$(snap_ts "$n")|$n"; done | sort -t'|' -k1,1 | cut -d'|' -f2)
+      echo "  $vol: $made report(s) written"
+    done
+  done
+}
+
+cmd_history() { # search all reports for a piece of a path
+  parse_flags "$@"; load_config; select_vols; select_targets all
+  ((${#ARGS[@]} == 1)) || die "Usage: bak history TEXT   (part of a file or folder name)"
+  local t vol dir found
+  for t in "${SEL_TARGETS[@]}"; do
+    if ! t_ready "$t"; then warn "$t: $T_WHY"; continue; fi
+    for vol in "${SEL_VOLS[@]}"; do
+      dir=$(t_path "$t")/$vol
+      echo "${BOLD}$t / $vol${RST}"
+      found=$(t_exec "$t" find "$dir" -maxdepth 1 -name '*.changes.txt' 2>/dev/null | sed 's/.*\///' | sort -t. -k2 |
+        while IFS= read -r f; do
+          t_exec "$t" cat "$dir/$f" </dev/null |
+            grep -E '^(DELETED|MOVED|MODIFIED|ADDED|METADATA) ' | grep -iF -- "${ARGS[0]}" |
+            sed "s/^/  $(snap_date "${f%.changes.txt}")  /"
+        done)
+      echo "${found:-  no matches}"
+    done
+  done
+}
+
+# ------------------------------------------------------------ transfer
+push_snapshot() { # push_snapshot TARGET VOL NAME [PARENT]   local -> target
+  local t=$1 vol=$2 name=$3 parent=${4:-}
+  local -a args=(send)
+  [[ -n $parent ]] && args+=(-p "$BAKDIR/$vol/$parent")
+  args+=("$BAKDIR/$vol/$name")
+  local -a st
+  btrfs "${args[@]}" | "${PV[@]}" | t_btrfs "$t" receive "$(t_path "$t")/$vol"
+  st=("${PIPESTATUS[@]}")
+  [[ ${st[0]} -eq 0 && ${st[2]} -eq 0 ]]
+}
+pull_snapshot() { # pull_snapshot TARGET VOL NAME [PARENT]   target -> local
+  local t=$1 vol=$2 name=$3 parent=${4:-} d
+  d=$(t_path "$t")/$vol
+  local -a args=(send)
+  [[ -n $parent ]] && args+=(-p "$d/$parent")
+  args+=("$d/$name")
+  local -a st
+  t_btrfs "$t" "${args[@]}" | "${PV[@]}" | btrfs receive "$BAKDIR/$vol"
+  st=("${PIPESTATUS[@]}")
+  [[ ${st[0]} -eq 0 && ${st[2]} -eq 0 ]]
+}
+drop_partial() { # drop_partial TARGET|local PATH   remove a half-received subvolume
+  if [[ $1 == local ]]; then btrfs subvolume delete "$2" >/dev/null 2>&1
+  else t_btrfs "$1" subvolume delete "$2" >/dev/null 2>&1; fi
+  return 0
+}
+push_comment() { # push_comment TARGET VOL NAME
+  [[ -f $BAKDIR/$2/$3.comment ]] || return 0
+  head -n1 "$BAKDIR/$2/$3.comment" | t_exec "$1" tee "$(t_path "$1")/$2/$3.comment" >/dev/null
+}
+
+restore_text() { # restore_text TARGET
+  local t=$1 base kind src
+  base=$(t_path "$t"); kind=$(t_kind "$t")
+  if [[ $kind == local ]]; then src="btrfs send $base/data/NAME"
+  else src="ssh $(t_host "$t") sudo btrfs send $base/data/NAME"; fi
+  cat <<EOF
+RESTORE WITHOUT bak   (written by bak on $(date '+%Y-%m-%d %H:%M'))
+
+Snapshots of each volume are in   $base/VOLUME/NAME
+  NAME is data.YYYYMMDDTHHMMSS (regular) or data-keep.YYYYMMDDTHHMMSS (pinned).
+  The comment of a pinned snapshot is in   $base/VOLUME/NAME.comment
+A copy of the bak script and of its config are next to this file:   $base/bak   $base/bak.conf
+  With them, restoring is:  sudo bash $base/bak restore --conf $base/bak.conf
+  (the ssh key for network targets is inside the backed-up /data/admin/bak-ssh)
+
+Just some files: a snapshot is a normal read-only folder.
+  cp -a $base/data/NAME/path/to/file  /somewhere/
+
+A whole volume, as root on the new system (DISK = its Btrfs partition, e.g. /dev/nvme0n1p3):
+  mkdir -p /run/btrfs-top
+  mount -o subvolid=5 DISK /run/btrfs-top
+  $src | btrfs receive /run/btrfs-top/
+  mv /run/btrfs-top/@data /run/btrfs-top/@data.old        # only if an @data exists
+  btrfs subvolume snapshot /run/btrfs-top/NAME /run/btrfs-top/@data
+  umount /run/btrfs-top
+  reboot                    # /data must be mounted from subvol=@data in /etc/fstab
+(The same with home / @home.)
+EOF
+}
+push_tools() { # push_tools TARGET   RESTORE.txt and a copy of this script, next to the backups
+  local t=$1 base; base=$(t_path "$t")
+  restore_text "$t" | t_exec "$t" tee "$base/RESTORE.txt" >/dev/null
+  t_exec "$t" tee "$base/bak" < "$SELF" >/dev/null && t_exec "$t" chmod 755 "$base/bak"
+  if [[ -r $CONF ]]; then t_exec "$t" tee "$base/bak.conf" < "$CONF" >/dev/null; fi
+}
+
+# ---------------------------------------------------------------- retention
+retention_keep() { # retention_keep NOW ITEM...   items "epoch|name", oldest first -> fills KEEP
+  local now=$1 i e n day wk mo age
+  shift
+  local -A sd=() sw=() sm=()
+  local -a items=("$@")
+  KEEP=()
+  for ((i = ${#items[@]} - 1; i >= 0; i--)); do
+    e=${items[i]%%|*}; n=${items[i]#*|}; age=$((now - e))
+    ((i == ${#items[@]} - 1)) && KEEP[$n]=1   # the newest always stays
+    day=$(date -d "@$e" +%F); wk=$(date -d "@$e" +%G-%V); mo=$(date -d "@$e" +%Y-%m)
+    if [[ -z ${sd[$day]:-} ]]; then sd[$day]=1; ((age <= KEEP_D * 86400)) && KEEP[$n]=1; fi
+    if [[ -z ${sw[$wk]:-} ]]; then sw[$wk]=1; ((age <= KEEP_W * 7 * 86400)) && KEEP[$n]=1; fi
+    if [[ -z ${sm[$mo]:-} ]]; then sm[$mo]=1; ((age <= KEEP_M * 31 * 86400)) && KEEP[$n]=1; fi
+  done
+}
+
+prune_target() { # prune_target TARGET VOL   (SNAPS for local and target must be loaded)
+  local t=$1 vol=$2 now n i c cm e prot dir
+  local -a items=() del=()
+  dir=$(t_path "$t")/$vol; now=$(date +%s)
+  fill_maps "$t" "$vol"
+  while IFS='|' read -r n i c cm; do
+    [[ -n $n && $c == 1 ]] || continue
+    is_pinned "$n" && continue
+    e=$(snap_epoch "$n"); items+=("$e|$n")
+  done <<< "${SNAPS[$t|$vol]:-}"
+  ((${#items[@]})) || return 0
+  if ((${items[${#items[@]} - 1]%%|*} > now + 3600)); then
+    warn "$t/$vol: newest snapshot is dated in the future (is the clock right?), not pruning"; return 0
+  fi
+  retention_keep "$now" "${items[@]}"
+  prot=$(common_names "$vol" | tail -n1)       # the parent of the next incremental send
+  [[ -n $prot ]] && KEEP[$prot]=1
+  for e in "${items[@]}"; do n=${e#*|}; [[ -n ${KEEP[$n]:-} ]] || del+=("$n"); done
+  ((${#del[@]})) || return 0
+  for n in "${del[@]}"; do
+    if ((DRY)); then echo "  would delete on $t: $n"
+    else t_btrfs "$t" subvolume delete "$dir/$n" >/dev/null && echo "  pruned on $t: $n" || warn "$t: could not delete $n"; fi
+  done
+  if ((!DRY)); then load_live "$t" "$vol" && cache_save "$t" "$vol"; fi
+}
+
+prune_local() { # prune_local VOL   keeps what the next incremental sends need
+  local vol=$1 t n i c cm onany lacking ispar
+  local -a active=() del=()
+  local -A ON=() parent=()
+  for t in "${TARGETS[@]}"; do [[ -n ${SNAPS[$t|$vol]:-} ]] && active+=("$t"); done
+  ((${#active[@]})) || return 0
+  for t in "${active[@]}"; do
+    fill_maps "$t" "$vol"
+    while IFS= read -r n; do [[ -n $n ]] && { ON["$t|$n"]=1; parent[$t]=$n; }; done < <(common_names "$vol")
+  done
+  # newest local snapshot that some target already has; anything newer was never sent
+  local newest_synced=""
+  for t in "${active[@]}"; do
+    [[ -n ${parent[$t]:-} ]] || continue
+    if [[ -z $newest_synced || $(snap_ts "${parent[$t]}") > $(snap_ts "$newest_synced") ]]; then newest_synced=${parent[$t]}; fi
+  done
+  while IFS='|' read -r n i c cm; do
+    [[ -n $n && $c == 1 ]] || continue
+    onany=0; lacking=0; ispar=0
+    for t in "${active[@]}"; do
+      if [[ -n ${ON["$t|$n"]:-} ]]; then onany=1; else lacking=1; fi
+      [[ ${parent[$t]:-} == "$n" ]] && ispar=1
+    done
+    ((ispar)) && continue                                       # parent of a future incremental send
+    if is_pinned "$n" && ((lacking)); then continue; fi         # pinned, and a target still misses it
+    if ((!onany)) && [[ -z $newest_synced || $(snap_ts "$n") > $(snap_ts "$newest_synced") ]]; then continue; fi  # never sent
+    del+=("$n")
+  done <<< "${SNAPS[local|$vol]:-}"
+  for n in "${del[@]}"; do
+    if ((DRY)); then echo "  would delete locally: $n"
+    else
+      btrfs subvolume delete "$BAKDIR/$vol/$n" >/dev/null && rm -f "$BAKDIR/$vol/$n.comment" && echo "  removed local snapshot: $n" ||
+        warn "could not delete local $n"
+    fi
+  done
+}
+
+# --------------------------------------------------------- argument parsing
+OPT_VOL=all; OPT_TO=""; OPT_COMMENT=""; OPT_FROM=""; OPT_SNAP=""; OPT_MODE=""; OPT_TODIR=""
+INPLACE=0; YES=0; CACHED=0; TEST=0
+PATHS=(); ARGS=(); SEL_VOLS=(); SEL_TARGETS=()
+
+parse_flags() {
+  OPT_VOL=all; OPT_TO=""; OPT_COMMENT=""; OPT_FROM=""; OPT_SNAP=""; OPT_MODE=""; OPT_TODIR=""
+  INPLACE=0; YES=0; CACHED=0; TEST=0; DRY=0; PATHS=(); ARGS=()
+  while (($#)); do
+    case $1 in
+      --*=*) set -- "${1%%=*}" "${1#*=}" "${@:2}"; continue ;;
+      --vol|-v)      (($# >= 2)) || die "$1 needs a value"; OPT_VOL=$2; shift 2 ;;
+      --to|-t)       (($# >= 2)) || die "$1 needs a value"; OPT_TO=$2; shift 2 ;;
+      --comment|-m)  (($# >= 2)) || die "$1 needs a value"; OPT_COMMENT=$2; shift 2 ;;
+      --from)        (($# >= 2)) || die "$1 needs a value"; OPT_FROM=$2; shift 2 ;;
+      --snap)        (($# >= 2)) || die "$1 needs a value"; OPT_SNAP=$2; shift 2 ;;
+      --mode)        (($# >= 2)) || die "$1 needs a value"; OPT_MODE=$2; shift 2 ;;
+      --path)        (($# >= 2)) || die "$1 needs a value"; PATHS+=("$2"); shift 2 ;;
+      --to-dir)      (($# >= 2)) || die "$1 needs a value"; OPT_TODIR=$2; shift 2 ;;
+      --in-place)    INPLACE=1; shift ;;
+      --yes|-y)      YES=1; shift ;;
+      --cached)      CACHED=1; shift ;;
+      --test)        TEST=1; shift ;;
+      --dry-run|-n)  DRY=1; shift ;;
+      --conf)        (($# >= 2)) || die "$1 needs a value"; CONF=$2; shift 2 ;;
+      --)            shift; ARGS+=("$@"); break ;;
+      -*)            die "Unknown option '$1' (see: bak help)" ;;
+      *)             ARGS+=("$1"); shift ;;
+    esac
+  done
+}
+select_vols() {
+  local x; local -a v=()
+  SEL_VOLS=()
+  if [[ $OPT_VOL == all ]]; then SEL_VOLS=("${VOLS[@]}"); return; fi
+  IFS=',' read -ra v <<< "$OPT_VOL"
+  for x in "${v[@]}"; do
+    [[ -n ${VOL_PATH[$x]:-} ]] || die "Unknown volume '$x' (use data, home or all)"
+    SEL_VOLS+=("$x")
+  done
+}
+select_targets() { # select_targets DEFAULT(one|all)
+  local x; local -a v=()
+  SEL_TARGETS=()
+  need_targets
+  case $OPT_TO in
+    "") if [[ $1 == all ]]; then SEL_TARGETS=("${TARGETS[@]}")
+        elif ((${#TARGETS[@]} == 1)); then SEL_TARGETS=("${TARGETS[0]}")
+        else die "Choose a target: --to NAME or --to all (configured: ${TARGETS[*]})"; fi ;;
+    all) SEL_TARGETS=("${TARGETS[@]}") ;;
+    *) IFS=',' read -ra v <<< "$OPT_TO"
+       for x in "${v[@]}"; do
+         [[ -n ${TLOC[$x]:-} ]] || die "Unknown target '$x' (configured: ${TARGETS[*]})"
+         SEL_TARGETS+=("$x")
+       done ;;
+  esac
+}
+require_bakdir() {
+  [[ $(findmnt -no FSROOT "$BAKDIR" 2>/dev/null) == /@backups ]] ||
+    die "$BAKDIR is not the @backups subvolume. Run: bak init"
+}
+require_source() { # require_source VOL
+  [[ $(findmnt -no FSROOT "${VOL_PATH[$1]}" 2>/dev/null) == "/@$1" ]] ||
+    die "${VOL_PATH[$1]} is not the @$1 subvolume, so it cannot be snapshotted here"
+}
+
+# ---------------------------------------------------------------- snapshot
+snap_create() { # snap_create VOL COMMENT -> LAST_SNAP
+  local vol=$1 comment=$2 ts name n=1 dir=$BAKDIR/$1 base
+  comment=${comment//$'\n'/ }
+  ts=${BAK_TS:-$(date +%Y%m%dT%H%M%S)}
+  base=$ts
+  while [[ -e $dir/$vol.$base || -e $dir/$vol-keep.$base || ( $DRY -eq 1 && -n ${VIRT[$vol]:-} && ${VIRT[$vol]} == *"$vol.$base"* ) ]]; do
+    n=$((n + 1)); base=${ts}_$n
+  done
+  if [[ -n $comment ]]; then name=$vol-keep.$base; else name=$vol.$base; fi
+  LAST_SNAP=$name
+  if ((DRY)); then
+    echo "  would create snapshot $name${comment:+  (pinned: \"$comment\")}"
+    VIRT[$vol]="$name|DRY-$name|1|$comment"
+    return 0
+  fi
+  mkdir -p "$dir"
+  btrfs subvolume snapshot -r "${VOL_PATH[$vol]}" "$dir/$name" >/dev/null || die "snapshot of ${VOL_PATH[$vol]} failed"
+  [[ -n $comment ]] && printf '%s\n' "$comment" > "$dir/$name.comment"
+  echo "  snapshot $name created${comment:+  (pinned: \"$comment\")}"
+}
+
+# -------------------------------------------------------------------- send
+sync_target() { # sync_target TARGET VOL...   returns 0 ok, 1 failed, 2 unreachable
+  local t=$1 vol base dir n i c cm parent failed=0 sent
+  shift
+  if ! t_ready "$t"; then warn "$t: $T_WHY"; return 2; fi
+  base=$(t_path "$t")
+  for vol in "$@"; do
+    dir=$base/$vol
+    if ((!DRY)); then t_exec "$t" mkdir -p "$dir" || { bad "$t: cannot create $dir"; failed=1; continue; }; fi
+    load_local "$vol"
+    load_live "$t" "$vol" || { bad "$t: cannot read $dir"; failed=1; continue; }
+    fill_maps "$t" "$vol"
+    local -a missing=() sent=()
+    local -A part=()
+    while IFS='|' read -r n i c cm; do [[ -n $n && $c == 0 ]] && part[$n]=1; done <<< "${SNAPS[$t|$vol]:-}"
+    while IFS='|' read -r n i c cm; do
+      [[ -n $n && $c == 1 ]] || continue
+      if [[ -z ${TI[$n]:-} ]]; then missing+=("$n")
+      elif [[ ${TI[$n]} != "$i" ]]; then warn "$t: $n exists there but is a different snapshot, skipped"; fi
+    done <<< "${SNAPS[local|$vol]:-}"
+    if ((${#missing[@]} == 0)); then echo "  $vol -> $t: already up to date"; fi
+    for n in "${missing[@]}"; do
+      parent=$(best_parent "$n")
+      if ((DRY)); then
+        echo "  would send $n to $t${parent:+ (incremental from $parent)}"; TI[$n]=${LI[$n]}; continue
+      fi
+      [[ -n ${part[$n]:-} ]] && { echo "  removing an unfinished copy of $n on $t"; drop_partial "$t" "$dir/$n"; }
+      if [[ -n $parent ]]; then echo "  sending $n to $t (incremental from $parent)"; else echo "  sending $n to $t (full copy)"; fi
+      if ! push_snapshot "$t" "$vol" "$n" "$parent"; then
+        drop_partial "$t" "$dir/$n"
+        if [[ -n $parent ]]; then
+          warn "$t: incremental send failed, trying a full copy"
+          if ! push_snapshot "$t" "$vol" "$n" ""; then drop_partial "$t" "$dir/$n"; bad "$t: sending $n failed"; failed=1; break; fi
+        else
+          bad "$t: sending $n failed"; failed=1; break
+        fi
+      fi
+      sent+=("$n"); TI[$n]=${LI[$n]}
+    done
+    if ((!DRY)) && ((${#sent[@]})); then
+      load_live "$t" "$vol" || { bad "$t: cannot read back $dir"; failed=1; continue; }
+      local -A back=()
+      while IFS='|' read -r n i c cm; do [[ $c == 1 ]] && back[$n]=$i; done <<< "${SNAPS[$t|$vol]:-}"
+      for n in "${sent[@]}"; do
+        if [[ ${back[$n]:-} == "${LI[$n]}" ]]; then push_comment "$t" "$vol" "$n"; write_report "$t" "$vol" "$n"
+        else bad "$t: $n did not arrive intact"; failed=1; fi
+      done
+      cache_save "$t" "$vol"
+    fi
+    if ((!failed)); then prune_target "$t" "$vol"; fi
+  done
+  if ((!DRY)); then
+    t_exec "$t" sync 2>/dev/null
+    push_tools "$t" 2>/dev/null || warn "$t: could not write RESTORE.txt and the script copy"
+  fi
+  return "$failed"
+}
+
+run_send() { # uses SEL_VOLS and SEL_TARGETS; returns the overall status
+  local t vol r overall=0 okc=0 failc=0 skipc=0 sel
+  for t in "${TARGETS[@]}"; do
+    sel=0; for x in "${SEL_TARGETS[@]}"; do [[ $x == "$t" ]] && sel=1; done
+    ((sel)) && continue
+    for vol in "${SEL_VOLS[@]}"; do cache_load "$t" "$vol" || true; done
+  done
+  for t in "${SEL_TARGETS[@]}"; do
+    echo "${BOLD}Target $t${RST} ($(t_path "$t")$([[ $(t_kind "$t") == ssh ]] && echo " on $(t_host "$t")"))"
+    sync_target "$t" "${SEL_VOLS[@]}"; r=$?
+    case $r in
+      0) okc=$((okc + 1)) ;;
+      1) failc=$((failc + 1)) ;;
+      *) skipc=$((skipc + 1)); for vol in "${SEL_VOLS[@]}"; do cache_load "$t" "$vol" || true; done ;;
+    esac
+  done
+  for vol in "${SEL_VOLS[@]}"; do
+    load_local "$vol"
+  done
+  echo "${BOLD}Local snapshots${RST}"
+  for vol in "${SEL_VOLS[@]}"; do prune_local "$vol"; done
+  if ((failc)); then overall=1; fi
+  if ((skipc)) && { [[ $OPT_TO != all ]] || ((okc == 0)); }; then overall=1; fi
+  if ((overall)); then echo "${RED}Finished with problems.${RST} Fix them and run: bak send"
+  elif ((DRY)); then echo "${YELLOW}Dry run: nothing was changed.${RST}"
+  else echo "${GREEN}Done.${RST}"; fi
+  return "$overall"
+}
+
+cmd_snap() {
+  parse_flags "$@"; load_config; select_vols; require_bakdir
+  local vol
+  for vol in "${SEL_VOLS[@]}"; do require_source "$vol"; done
+  echo "${BOLD}Snapshots${RST}"
+  for vol in "${SEL_VOLS[@]}"; do snap_create "$vol" "$OPT_COMMENT"; done
+  echo "Not sent anywhere yet. Run: bak send"
+}
+
+cmd_backup() {
+  parse_flags "$@"; load_config; select_vols; select_targets one; require_bakdir
+  local vol
+  for vol in "${SEL_VOLS[@]}"; do require_source "$vol"; done
+  echo "${BOLD}Snapshots${RST}"
+  for vol in "${SEL_VOLS[@]}"; do snap_create "$vol" "$OPT_COMMENT"; done
+  run_send
+}
+
+cmd_send() {
+  parse_flags "$@"; load_config; select_vols; select_targets one; require_bakdir
+  run_send
+}
+
+cmd_prune() {
+  parse_flags "$@"; load_config; select_vols; select_targets all; require_bakdir
+  local t vol
+  for t in "${TARGETS[@]}"; do refresh_target "$t" "${SEL_VOLS[@]}"; done
+  for vol in "${SEL_VOLS[@]}"; do load_local "$vol"; done
+  for t in "${SEL_TARGETS[@]}"; do
+    if [[ ${SRC_STATE[$t]} != live ]]; then warn "$t is not reachable, skipped"; continue; fi
+    echo "${BOLD}Target $t${RST}"
+    for vol in "${SEL_VOLS[@]}"; do prune_target "$t" "$vol"; done
+  done
+  echo "${BOLD}Local snapshots${RST}"
+  for vol in "${SEL_VOLS[@]}"; do prune_local "$vol"; done
+  echo "Done."
+}
+
+# -------------------------------------------------------------------- list
+cmd_list() {
+  parse_flags "$@"; load_config; select_vols
+  local t vol n i c cm w k line
+  local -A W=() CM=() seen=()
+  [[ -d $BAKDIR/.cache || -d $BAKDIR ]] || die "$BAKDIR does not exist. Run: bak init"
+  for t in "${TARGETS[@]}"; do
+    if ((CACHED)); then SRC_STATE[$t]=none; for vol in "${SEL_VOLS[@]}"; do cache_load "$t" "$vol" && SRC_STATE[$t]=cached; done
+    else refresh_target "$t" "${SEL_VOLS[@]}"; fi
+  done
+  if ((${#TARGETS[@]})); then
+    local tstat=""
+    for t in "${TARGETS[@]}"; do
+      case ${SRC_STATE[$t]} in
+        live) tstat+="$t (connected)  " ;;
+        cached) tstat+="$t (not connected: last known list, marked *)  " ;;
+        *) tstat+="$t (not connected, nothing known yet)  " ;;
+      esac
+    done
+    echo "${BOLD}Targets${RST}  $tstat"
+  fi
+  for vol in "${SEL_VOLS[@]}"; do
+    W=(); CM=()
+    load_live local "$vol" || SNAPS["local|$vol"]=""
+    for w in local "${TARGETS[@]}"; do
+      k=$w; [[ $w != local && ${SRC_STATE[$w]} == cached ]] && k="$w*"
+      while IFS='|' read -r n i c cm; do
+        [[ -n $n && $c == 1 ]] || continue
+        W[$n]+="${W[$n]:+ }$k"; [[ -n $cm && -z ${CM[$n]:-} ]] && CM[$n]=$cm
+      done <<< "${SNAPS[$w|$vol]:-}"
+    done
+    echo
+    echo "${BOLD}$vol${RST}  (@$vol, ${VOL_PATH[$vol]})"
+    if ((${#W[@]} == 0)); then echo "  (no snapshots)"; continue; fi
+    while IFS='|' read -r _ n; do
+      local kind=regular; is_pinned "$n" && kind=pinned
+      printf '  %-28s %-8s %-32s %s\n' "$n" "$kind" "${CM[$n]:+\"${CM[$n]}\"}" "${W[$n]}"
+    done < <(for n in "${!W[@]}"; do echo "$(snap_ts "$n")|$n"; done | sort -r -t'|' -k1,1)
+  done
+}
+
+# ------------------------------------------------------------------ delete
+cmd_delete() {
+  parse_flags "$@"; load_config; require_bakdir
+  local n vol w pinned=0 where
+  local -a names=("${ARGS[@]}") froms=()
+  ((${#names[@]})) || die "Usage: bak delete NAME... --from local|NAME|all   (names: see bak list)"
+  [[ -n $OPT_FROM ]] || die "Say where to delete from: --from local, --from NAME[,NAME] or --from all"
+  if [[ $OPT_FROM == all ]]; then froms=(local "${TARGETS[@]}")
+  else IFS=',' read -ra froms <<< "$OPT_FROM"
+    for w in "${froms[@]}"; do [[ $w == local || -n ${TLOC[$w]:-} ]] || die "Unknown place '$w'"; done; fi
+  local -a plan=()
+  for n in "${names[@]}"; do
+    vol=$(snap_vol "$n"); [[ -n $vol && -n ${VOL_PATH[$vol]:-} ]] || die "'$n' is not a snapshot name (see: bak list)"
+    is_pinned "$n" && pinned=1
+    for w in "${froms[@]}"; do
+      if [[ $w != local ]]; then t_ready "$w" || { warn "$w: $T_WHY (skipped)"; continue; }; fi
+      load_live "$w" "$vol" || { warn "cannot read $w"; continue; }
+      grep -q "^$n|" <<< "${SNAPS[$w|$vol]:-}" && plan+=("$w|$n")
+    done
+  done
+  ((${#plan[@]})) || { echo "Nothing to delete: those snapshots are not in the chosen place(s)."; return 0; }
+  echo "Will delete:"
+  for where in "${plan[@]}"; do echo "  ${where#*|}   from ${where%%|*}"; done
+  ((pinned)) && echo "${YELLOW}Includes PINNED snapshots (made with a comment).${RST}"
+  if ((DRY)); then echo "Dry run: nothing deleted."; return 0; fi
+  if ((pinned)); then
+    local a; read -rp "Type 'delete' to confirm: " a || exit 1; [[ $a == delete ]] || { echo "Cancelled."; return 0; }
+  else confirm "Delete?" || { echo "Cancelled."; return 0; }; fi
+  for where in "${plan[@]}"; do
+    w=${where%%|*}; n=${where#*|}; vol=$(snap_vol "$n")
+    if [[ $w == local ]]; then btrfs subvolume delete "$BAKDIR/$vol/$n" >/dev/null && rm -f "$BAKDIR/$vol/$n.comment" && echo "  deleted $n locally" || warn "could not delete $n locally"
+    else t_btrfs "$w" subvolume delete "$(t_path "$w")/$vol/$n" >/dev/null && t_exec "$w" rm -f "$(t_path "$w")/$vol/$n.comment" && echo "  deleted $n on $w" || warn "could not delete $n on $w"
+      load_live "$w" "$vol" && cache_save "$w" "$vol"; fi
+  done
+}
+
+# ----------------------------------------------------------------- restore
+fetch_local() { # fetch_local TARGET VOL NAME -> make sure $BAKDIR/VOL/NAME exists locally
+  local t=$1 vol=$2 name=$3 parent
+  FETCHED_NEW=0
+  load_local "$vol"
+  grep -q "^$name|[^|]*|1|" <<< "${SNAPS[local|$vol]:-}" && return 0
+  t_ready "$t" || { echo "${RED}$t: $T_WHY${RST}" >&2; return 1; }
+  load_live "$t" "$vol" || { echo "${RED}cannot read $t${RST}" >&2; return 1; }
+  grep -q "^$name|[^|]*|1|" <<< "${SNAPS[$t|$vol]:-}" || { echo "${RED}$name is not (completely) on $t${RST}" >&2; return 1; }
+  fill_maps "$t" "$vol"
+  parent=$(best_parent "$name")
+  mkdir -p "$BAKDIR/$vol"
+  if [[ -n $parent ]]; then echo "Copying $name from $t to this disk (incremental from $parent) ..."
+  else echo "Copying $name from $t to this disk (full copy) ..."; fi
+  if ! pull_snapshot "$t" "$vol" "$name" "$parent"; then
+    drop_partial local "$BAKDIR/$vol/$name"
+    if [[ -n $parent ]]; then
+      echo "Incremental copy failed, trying a full copy ..."
+      pull_snapshot "$t" "$vol" "$name" "" || { drop_partial local "$BAKDIR/$vol/$name"; return 1; }
+    else return 1; fi
+  fi
+  if t_exec "$t" test -f "$(t_path "$t")/$vol/$name.comment" 2>/dev/null; then
+    t_exec "$t" cat "$(t_path "$t")/$vol/$name.comment" > "$BAKDIR/$vol/$name.comment"
+  fi
+  load_local "$vol"
+  grep -q "^$name|[^|]*|1|" <<< "${SNAPS[local|$vol]:-}" || return 1
+  FETCHED_NEW=1
+}
+
+restore_files() { # restore_files SRC VOL NAME
+  local src=$1 vol=$2 name=$3 sdir dest p temp=0
+  if [[ $src == local ]]; then sdir=$BAKDIR/$vol/$name
+  elif [[ $(t_kind "$src") == local ]]; then sdir=$(t_path "$src")/$vol/$name
+  else fetch_local "$src" "$vol" "$name" || die "Could not get $name from $src"; temp=$FETCHED_NEW; sdir=$BAKDIR/$vol/$name; fi
+  [[ -d $sdir ]] || die "$sdir not found"
+  if [[ -n $OPT_TODIR ]]; then dest=$OPT_TODIR
+  elif ((INPLACE)); then dest=${VOL_PATH[$vol]}
+  elif [[ -t 0 && $YES -eq 0 ]]; then
+    echo "Where should the files go?"
+    pick "Choose" "Into a new folder ${VOL_PATH[$vol]}/restore-$name (safe: look first, then move what you need)" \
+                  "Straight into ${VOL_PATH[$vol]} (files with the same path are overwritten, nothing is deleted)" || return 1
+    if ((PICK == 0)); then dest=${VOL_PATH[$vol]}/restore-$name; else dest=${VOL_PATH[$vol]}; fi
+  else dest=${VOL_PATH[$vol]}/restore-$name; fi
+  echo
+  echo "From   : $name ($(snap_date "$name")) on $src"
+  echo "To     : $dest"
+  if ((${#PATHS[@]})); then echo "Only   : ${PATHS[*]}"; else echo "What   : everything in the snapshot"; fi
+  if ((YES == 0)); then confirm "Copy now?" || { echo "Cancelled."; ((temp)) && drop_partial local "$BAKDIR/$vol/$name"; return 0; }; fi
+  mkdir -p "$dest"
+  if ((${#PATHS[@]} == 0)); then
+    cp -a --reflink=auto -- "$sdir"/. "$dest"/ || warn "cp reported errors"
+  else
+    for p in "${PATHS[@]}"; do
+      p=${p#/}
+      [[ $p != *..* ]] || { warn "'$p' is not allowed (no ..)"; continue; }
+      [[ -e $sdir/$p || -L $sdir/$p ]] || { warn "$p does not exist in $name"; continue; }
+      (cd "$sdir" && cp -a --reflink=auto --parents -- "$p" "$dest"/) || warn "could not copy $p"
+    done
+  fi
+  if ((temp)); then
+    btrfs subvolume delete "$BAKDIR/$vol/$name" >/dev/null 2>&1; rm -f "$BAKDIR/$vol/$name.comment"
+  fi
+  echo "${GREEN}Done.${RST} Files are in $dest"
+}
+
+restore_volume() { # restore_volume SRC VOL NAME
+  local src=$1 vol=$2 name=$3 ts old new
+  if [[ $src != local ]]; then fetch_local "$src" "$vol" "$name" || die "Could not get $name from $src"; fi
+  [[ -d $BAKDIR/$vol/$name ]] || die "$BAKDIR/$vol/$name not found"
+  echo
+  echo "${BOLD}Replace the whole @$vol with $name ($(snap_date "$name"))${RST}"
+  echo "  - the current @$vol is NOT deleted: it is renamed to @$vol.old-DATE"
+  echo "  - everything written to ${VOL_PATH[$vol]} after this moment goes to the old one until you reboot"
+  echo "  - reboot right after (or unmount and mount ${VOL_PATH[$vol]} when nothing uses it)"
+  [[ $vol == home ]] && echo "  - for @home: close your desktop session first, ideally run this from a text console"
+  if ((YES == 0)); then confirm "Continue?" || { echo "Cancelled."; return 0; }; fi
+  mount_top
+  ts=$(date +%Y%m%d-%H%M%S)
+  new=$TOP/@$vol; old=$TOP/@$vol.old-$ts
+  if [[ -e $new ]]; then mv "$new" "$old" || die "Could not rename @$vol"; fi
+  if ! btrfs subvolume snapshot "$BAKDIR/$vol/$name" "$new" >/dev/null; then
+    [[ -e $old ]] && mv "$old" "$new"
+    die "Failed. Nothing changed."
+  fi
+  echo "${GREEN}Done.${RST} New @$vol created from $name."
+  [[ -e $old ]] && echo "Previous one: @$vol.old-$ts (see: bak old)"
+  grep -qsE "subvol=/?@$vol([, ]|\$)" /etc/fstab || echo "${YELLOW}Note:${RST} /etc/fstab has no line mounting subvol=@$vol on ${VOL_PATH[$vol]}"
+  echo "Next: sudo reboot"
+}
+
+cmd_restore() {
+  parse_flags "$@"; load_config; need_targets; require_bakdir
+  local vol=$OPT_VOL t n i c cm k label
+  local -a srcs=() slabels=() names=() nlabels=()
+  if [[ $vol == all ]]; then
+    ((YES)) && die "--yes needs --vol"
+    echo "Which volume do you want to restore?"
+    pick "Choose" "${VOLS[@]}" || { echo "Cancelled."; return 0; }
+    vol=${VOLS[PICK]}
+  fi
+  [[ -n ${VOL_PATH[$vol]:-} && $vol != *,* ]] || die "Restore works on one volume at a time: --vol data or --vol home"
+
+  # where could it come from?
+  load_live local "$vol" || SNAPS["local|$vol"]=""
+  k=$(grep -c . <<< "${SNAPS[local|$vol]:-}")
+  if [[ -n ${SNAPS[local|$vol]:-} && ( -z $OPT_FROM || $OPT_FROM == local ) ]]; then srcs+=(local); slabels+=("local (this disk): $k snapshot(s)"); fi
+  for t in "${TARGETS[@]}"; do
+    [[ -n $OPT_FROM && $OPT_FROM != "$t" ]] && continue
+    if t_ready "$t"; then
+      load_live "$t" "$vol" || SNAPS["$t|$vol"]=""
+      cache_save "$t" "$vol"
+      k=$(grep -c . <<< "${SNAPS[$t|$vol]:-}")
+      ((k)) && { srcs+=("$t"); slabels+=("$t: $k snapshot(s)"); }
+    else echo "  (not available: $t - $T_WHY)"; fi
+  done
+  ((${#srcs[@]})) || die "No snapshots of $vol found${OPT_FROM:+ in $OPT_FROM} (check the drive / network, then: bak list)"
+
+  local src
+  if ((${#srcs[@]} == 1)); then src=${srcs[0]}; echo "Source: ${slabels[0]}"
+  else
+    echo "Where do you want to restore from?"
+    pick "Choose" "${slabels[@]}" || { echo "Cancelled."; return 0; }
+    src=${srcs[PICK]}
+  fi
+
+  local name=$OPT_SNAP
+  if [[ -z $name ]]; then
+    while IFS='|' read -r n i c cm; do
+      [[ -n $n && $c == 1 ]] || continue
+      label="$n   $(snap_date "$n")   $(is_pinned "$n" && echo pinned || echo regular)${cm:+   \"$cm\"}"
+      names=("$n" "${names[@]}"); nlabels=("$label" "${nlabels[@]}")
+    done <<< "${SNAPS[$src|$vol]}"
+    echo "Which snapshot? (newest first)"
+    pick "Choose" "${nlabels[@]}" || { echo "Cancelled."; return 0; }
+    name=${names[PICK]}
+  else
+    grep -q "^$name|[^|]*|1|" <<< "${SNAPS[$src|$vol]:-}" || die "$name is not in $src"
+  fi
+
+  local mode=$OPT_MODE
+  if [[ -z $mode ]]; then
+    echo "What do you want to do?"
+    pick "Choose" "files   - copy files back (no reboot, nothing else is touched)" \
+                  "volume  - replace the whole @$vol (wiped disk or reinstall)" || { echo "Cancelled."; return 0; }
+    ((PICK == 0)) && mode=files || mode=volume
+  fi
+  case $mode in
+    files) restore_files "$src" "$vol" "$name" ;;
+    volume) restore_volume "$src" "$vol" "$name" ;;
+    *) die "--mode is files or volume" ;;
+  esac
+}
+
+# ------------------------------------------------------------------- check
+test_target() { # test_target TARGET: two tiny snapshots, one full and one incremental
+  local t=$1 ld=$BAKDIR/.test td n1=test.20000101T000001 n2=test.20000101T000002 out i c
+  td=$(t_path "$t")/.bak-test
+  rm -rf "${ld:?}" 2>/dev/null
+  for n in $n2 $n1 src; do btrfs subvolume delete "$ld/$n" >/dev/null 2>&1; done
+  mkdir -p "$ld"
+  t_exec "$t" mkdir -p "$td" || { bad "$t: cannot create $td"; return; }
+  btrfs subvolume create "$ld/src" >/dev/null && echo one > "$ld/src/f" &&
+    btrfs subvolume snapshot -r "$ld/src" "$ld/$n1" >/dev/null || { bad "$t: cannot create test snapshot"; return; }
+  local -a st
+  btrfs send -q "$ld/$n1" | t_btrfs "$t" receive -q "$td"; st=("${PIPESTATUS[@]}")
+  if ((st[0] || st[1])); then bad "$t: full send/receive failed"
+  else
+    echo two >> "$ld/src/f"; btrfs subvolume snapshot -r "$ld/src" "$ld/$n2" >/dev/null
+    btrfs send -q -p "$ld/$n1" "$ld/$n2" | t_btrfs "$t" receive -q "$td"; st=("${PIPESTATUS[@]}")
+    if ((st[0] || st[1])); then bad "$t: incremental send/receive failed"
+    else
+      out=$(scan_dir "$t" "$td" test) || out=""
+      if [[ $(grep -c '|1|' <<< "$out") -eq 2 ]]; then ok "$t: full and incremental send/receive work"; else bad "$t: test snapshots did not arrive complete"; fi
+    fi
+  fi
+  t_btrfs "$t" subvolume delete "$td/$n2" "$td/$n1" >/dev/null 2>&1
+  t_exec "$t" rmdir "$td" 2>/dev/null
+  for n in $n2 $n1 src; do btrfs subvolume delete "$ld/$n" >/dev/null 2>&1; done
+  rmdir "$ld" 2>/dev/null
+}
+
+cmd_check() {
+  parse_flags "$@"
+  local t vol n i c cm newest age used pcent
+  echo "${BOLD}Setup${RST}"
+  if load_config; then ok "config $CONF: ${#TARGETS[@]} target(s)"; else warn "no config at $CONF (run: bak init)"; fi
+  [[ $(findmnt -no FSROOT "$BAKDIR" 2>/dev/null) == /@backups ]] && ok "$BAKDIR is the @backups subvolume" || bad "$BAKDIR is not the @backups subvolume (run: bak init)"
+  for vol in "${VOLS[@]}"; do
+    if [[ $(findmnt -no FSROOT "${VOL_PATH[$vol]}" 2>/dev/null) == "/@$vol" ]]; then ok "${VOL_PATH[$vol]} is the @$vol subvolume"
+    else warn "${VOL_PATH[$vol]} is not the @$vol subvolume ($vol cannot be backed up)"; fi
+  done
+  command -v btrfs >/dev/null && ok "btrfs-progs installed" || bad "btrfs-progs missing"
+  [[ ${PV[0]} == pv ]] && ok "pv installed (progress bar)" || echo "  --     pv not used (apt install pv for a progress bar)"
+  pcent=$(df --output=pcent "$BAKDIR" 2>/dev/null | tail -1 | tr -dc 0-9)
+  if [[ -n $pcent ]] && ((pcent >= 90)); then warn "this disk is ${pcent}% full"; else ok "this disk is ${pcent:-?}% full"; fi
+  [[ -f $SELF ]] && bash -n "$SELF" && ok "script syntax OK"
+
+  for t in "${TARGETS[@]}"; do
+    echo; echo "${BOLD}Target $t${RST}  ${TLOC[$t]}"
+    if [[ $(t_kind "$t") == ssh ]]; then
+      [[ -r $SSH_KEY ]] && ok "ssh key $SSH_KEY" || bad "ssh key $SSH_KEY missing (run: bak keygen)"
+    fi
+    if t_ready "$t"; then
+      ok "reachable, Btrfs, usable"
+      refresh_target "$t" "${VOLS[@]}"
+      for vol in "${VOLS[@]}"; do
+        [[ $(findmnt -no FSROOT "${VOL_PATH[$vol]}" 2>/dev/null) == "/@$vol" ]] || continue
+        newest=""
+        while IFS='|' read -r n i c cm; do
+          [[ -n $n && $c == 1 ]] && newest=$n
+          [[ -n $n && $c == 0 ]] && warn "$t/$vol: unfinished copy of $n (the next send removes it)"
+        done <<< "${SNAPS[$t|$vol]:-}"
+        if [[ -z $newest ]]; then warn "$vol: nothing backed up to $t yet"
+        else
+          age=$(( ($(date +%s) - $(snap_epoch "$newest")) / 86400 ))
+          if ((age > WARN_DAYS)); then warn "$vol: last backup to $t is $age day(s) old ($newest)"
+          else ok "$vol: last backup to $t: $newest ($age day(s) ago)"; fi
+        fi
+      done
+      if ((TEST)); then test_target "$t"; fi
+    else
+      warn "not available now: $T_WHY"
+    fi
+  done
+  ((TEST)) || { echo; echo "Tip: bak check --test proves that sending works on every target."; }
+  summary
+}
+
+# --------------------------------------------------------------- init, keygen
+cmd_init() {
+  parse_flags "$@"
+  local dev uuid line
+  echo "${BOLD}Setting up $BAKDIR${RST}"
+  if [[ $(findmnt -no FSROOT "$BAKDIR" 2>/dev/null) == /@backups ]]; then
+    echo "  $BAKDIR is already the @backups subvolume."
+  else
+    [[ $(findmnt -no FSTYPE /data 2>/dev/null) == btrfs ]] || die "/data is not on Btrfs; nothing to set up"
+    dev=$(findmnt -no SOURCE /data | sed 's/\[.*//')
+    uuid=$(findmnt -no UUID /data)
+    mount_top /data
+    [[ -e $TOP/@backups ]] || btrfs subvolume create "$TOP/@backups" >/dev/null || die "cannot create @backups"
+    echo "  subvolume @backups exists"
+    mkdir -p "$BAKDIR"
+    line="UUID=$uuid $BAKDIR btrfs subvol=@backups,compress=zstd:1 0 0"
+    if grep -qs "[[:space:]]${BAKDIR}[[:space:]]" /etc/fstab; then
+      echo "  /etc/fstab already has a line for $BAKDIR"
+    else
+      echo "  Needs this line in /etc/fstab:"; echo "    $line"
+      if confirm "  Add it now (a backup is saved as /etc/fstab.backup-bak)?"; then
+        cp /etc/fstab /etc/fstab.backup-bak || die "Cannot back up /etc/fstab, nothing was changed"
+        echo "$line" >> /etc/fstab || die "Cannot write /etc/fstab"
+        echo "  line added"
+      else echo "  Add it yourself (sudoedit /etc/fstab), then run: sudo mount $BAKDIR"; return 0; fi
+    fi
+    systemctl daemon-reload 2>/dev/null
+    mount "$BAKDIR" || die "mount $BAKDIR failed, check /etc/fstab"
+    cleanup_top; TOP_MOUNTED=0
+  fi
+  chmod 700 "$BAKDIR"
+  mkdir -p "$CACHE" "${VOLS[@]/#/$BAKDIR/}"
+  echo "  folders for ${VOLS[*]} ready"
+  if [[ -e $CONF ]]; then echo "  config $CONF exists"
+  else
+    mkdir -p "$(dirname "$CONF")"
+    cat > "$CONF" <<'EOS'
+# bak configuration. One setting per line; '#' starts a comment.
+
+# Targets: where backups are sent. Names: letters, digits, - and _
+# An external Btrfs drive, mounted (the folder must already exist on the drive):
+#target disk /mnt/backup-drive/bak
+# Another Linux machine with Btrfs, over ssh (see "bak keygen"):
+#target nas  bak@192.168.1.20:/srv/backups/mypc
+
+# Retention for REGULAR snapshots (without comment). Pinned ones are never pruned.
+keep_daily   7
+keep_weekly  4
+keep_monthly 6
+
+# Warn in "bak check" when the last backup to a target is older than this many days.
+warn_days 7
+
+# Extra ssh options, e.g. a different port:
+#ssh_extra -p 2222
+
+# Progress bar while sending (needs the pv package). "no" leaves pv out of the transfer.
+#progress no
+EOS
+    echo "  wrote a sample config: $CONF (edit it and add your targets)"
+  fi
+  echo
+  echo "Next: edit $CONF, then run: bak check"
+}
+
+cmd_keygen() {
+  load_config || true
+  mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
+  if [[ -f $SSH_KEY ]]; then echo "Key already exists: $SSH_KEY"
+  else ssh-keygen -q -t ed25519 -N '' -C "bak@$(hostname)" -f "$SSH_KEY" && echo "Created $SSH_KEY"; fi
+  echo
+  echo "Public key (add it to ~/.ssh/authorized_keys of the user on the OTHER machine):"
+  echo
+  cat "$SSH_KEY.pub"
+  echo
+  echo "On the other machine, as root (user 'bak', folder /srv/backups, adjust to taste):"
+  echo "  adduser --disabled-password --gecos '' bak"
+  echo "  install -d -o bak -g bak -m 700 ~bak/.ssh"
+  echo "  echo '<the public key above>' >> ~bak/.ssh/authorized_keys"
+  echo "  chown bak:bak ~bak/.ssh/authorized_keys; chmod 600 ~bak/.ssh/authorized_keys"
+  echo "  echo 'bak ALL=(root) NOPASSWD: $(command -v btrfs || echo /usr/bin/btrfs)' > /etc/sudoers.d/bak-btrfs"
+  echo "  install -d -o bak -g bak /srv/backups/mypc      # must be on a Btrfs filesystem"
+  echo "Then add to $CONF:   target nas bak@HOST:/srv/backups/mypc"
+  echo "and run:             bak check --test"
+}
+
+# --------------------------------------------------------------------- old
+cmd_old() {
+  parse_flags "$@"
+  mount_top "$([[ -d $BAKDIR ]] && echo "$BAKDIR" || echo /data)"
+  local sub=${ARGS[0]:-list} d found=0 name
+  case $sub in
+    list)
+      echo "Previous volumes left behind by a volume restore:"
+      for d in "$TOP"/@data.old-* "$TOP"/@home.old-*; do [[ -d $d ]] || continue; found=1; echo "  ${d##*/}"; done
+      if ((found)); then echo "Delete one with: bak old rm NAME"; else echo "  none"; fi ;;
+    rm)
+      name=${ARGS[1]:-}
+      [[ $name =~ ^@(data|home)\.old-[0-9]{8}-[0-9]{6}$ ]] || die "Give a name like @data.old-20260101-120000 (see: bak old)"
+      [[ -d $TOP/$name ]] || die "$name not found"
+      [[ $(findmnt -no FSROOT /data 2>/dev/null) == "/$name" || $(findmnt -no FSROOT /home 2>/dev/null) == "/$name" ]] && die "$name is in use"
+      confirm "Permanently delete $name (a whole previous volume)?" || { echo "Cancelled."; return 0; }
+      btrfs subvolume delete "$TOP/$name" ;;
+    *) die "Usage: bak old [list|rm NAME]" ;;
+  esac
+}
+
+cmd_install() {
+  local user home bindir compdir
+  user=${SUDO_USER:-}
+  [[ -n $user && $user != root ]] || die "Run it as your normal user (it uses sudo itself): bash ./bak install"
+  home=$(getent passwd "$user" | cut -d: -f6)
+  [[ -d $home ]] || die "Cannot find the home directory of $user"
+  bindir=$home/.local/bin
+  compdir=$home/.local/share/bash-completion/completions
+  mkdir -p "$(dirname "$DEST")"
+  [[ $SELF == "$DEST" ]] || install -m 755 "$SELF" "$DEST"
+  runuser -u "$user" -- mkdir -p "$bindir" "$compdir"
+  runuser -u "$user" -- ln -sf "$DEST" "$bindir/bak"
+  echo "complete -W \"$COMMANDS\" bak" | runuser -u "$user" -- tee "$compdir/bak" >/dev/null
+  echo "Installed: $bindir/bak -> $DEST"
+  echo "Tab completion: $compdir/bak (open a new shell)"
+  echo "Next: bak init"
+}
+
+# ---------------------------------------------------------------- dispatch
+case $cmd in
+  list|ls|install|history) ;;
+  *) exec 9>"$LOCK"; flock -n 9 || die "another bak is running" ;;
+esac
+
+case $cmd in
+  backup)          cmd_backup "$@" ;;
+  snap)            cmd_snap "$@" ;;
+  send)            cmd_send "$@" ;;
+  list|ls)         cmd_list "$@" ;;
+  prune)           cmd_prune "$@" ;;
+  delete|rm)       cmd_delete "$@" ;;
+  restore)         cmd_restore "$@" ;;
+  report)          cmd_report "$@" ;;
+  history)         cmd_history "$@" ;;
+  check)           cmd_check "$@" ;;
+  init)            cmd_init "$@" ;;
+  keygen)          cmd_keygen "$@" ;;
+  old)             cmd_old "$@" ;;
+  install)         cmd_install "$@" ;;
+  *) echo "bak: unknown command '$cmd'" >&2; echo >&2; usage_main >&2; exit 1 ;;
+esac
