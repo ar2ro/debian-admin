@@ -8,6 +8,12 @@ incus-ui-cert/
 apt-snapper.sh
 rollback.sh
 
+# Obsidian directories
+**/.obsidian/
+**/.obsidian
+**/obsidian.d/
+**/obsidian.d
+
 # Backups, logs and leftovers
 *.backup
 *.log
