@@ -3,6 +3,7 @@ setup-state
 
 # Certificate material created on one machine
 incus-ui-cert/
+incus-chuwi-ca/
 
 # Written by the step "snapshots"; the script recreates them
 apt-snapper.sh
